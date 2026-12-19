@@ -74,21 +74,21 @@ jobs:
               )
               welcome.write_text(wtxt, encoding="utf-8")
 
-          # Подключаем панораму US8ITA_RunSpectrum на F+5 (ACTION_NOAA) поверх родного цикла
-          action = Path("src/app/action.c")
-          if action.exists():
-              atxt = action.read_text(encoding="utf-8", errors="ignore")
-              proto = "extern void US8ITA_RunSpectrum(void);\nextern void US8ITA_RunSimpleMenu(void);\n"
-              if "US8ITA_RunSpectrum" not in atxt:
-                  atxt = proto + atxt
-              atxt, n_noaa = re.subn(
-                  r"(void\s+ACTION_NOAA\s*\([^)]*\)\s*\{)",
-                  r"\1\n    gWasFKeyPressed = false;\n    US8ITA_RunSpectrum();\n    return;",
-                  atxt,
-                  count=1,
-              )
-              action.write_text(atxt, encoding="utf-8")
-              print(f"HOOKED ACTION_NOAA -> US8ITA_RunSpectrum: {n_noaa}")
+          # Прямой перехват F + 5 в MAIN_ProcessKeys (не зависит от ENABLE_NOAA)
+          app_main = Path("src/app/main.c")
+          mtxt = app_main.read_text(encoding="utf-8", errors="ignore")
+          if "US8ITA_RunSpectrum" not in mtxt:
+              mtxt = "extern void US8ITA_RunSpectrum(void);\n" + mtxt
+          mtxt, n_key = re.subn(
+              r"(void\s+MAIN_ProcessKeys\s*\(\s*KEY_Code_t\s+Key\s*,\s*bool\s+bKeyPressed\s*,\s*bool\s+bKeyHeld\s*\)\s*\{)",
+              r"\1\n    if (bKeyPressed && !bKeyHeld && gWasFKeyPressed && Key == KEY_5) { gWasFKeyPressed = false; gUpdateStatus = true; US8ITA_RunSpectrum(); return; }",
+              mtxt,
+              count=1,
+          )
+          app_main.write_text(mtxt, encoding="utf-8")
+          print(f"HOOKED app/main.c F+5: {n_key}")
+          if n_key == 0:
+              raise SystemExit("ERROR: MAIN_ProcessKeys signature not matched")
           PY
 
       - name: Собрать uv_k5_scanner_v1.bin
