@@ -22,7 +22,7 @@ jobs:
           URL="https://github.com"
           git clone --depth 1 --recurse-submodules --shallow-submodules "${URL}/DualTachyon/uv-k5-firmware.git" src
 
-      - name: Добавить надстройку US8ITA поверх родной прошивки
+      - name: Добавить надстройку US8ITA и открыть TX 18-1300 МГц везде
         run: |
           python3 - << 'PY'
           from pathlib import Path
@@ -49,18 +49,25 @@ jobs:
               mk_txt = mk_txt.replace("app/app.o", "app/app.o\nOBJS += app/us8ita_ui.o", 1)
           mk.write_text(mk_txt, encoding="utf-8")
 
-          # Расширяем нижнюю границу первого диапазона до 18 МГц (чтобы вводились 27 МГц и КВ)
+          # Расширяем границы диапазонов в стоке до 18 - 1300 МГц
           freq_c = Path("src/frequencies.c")
           if freq_c.exists():
               ftxt = freq_c.read_text(encoding="utf-8", errors="ignore")
               ftxt = re.sub(r"\b5000000\b", "1800000", ftxt, count=1)
+              ftxt = re.sub(r"\b60000000\b", "130000000", ftxt)
               freq_c.write_text(ftxt, encoding="utf-8")
 
-          # Снимаем программную блокировку F Lock в radio.c
+          # Снимаем все программные блокировки TX (F_LOCK и TX_freq_check_permission) в стоковом radio.c
           radio = Path("src/radio.c")
           if radio.exists():
               rtxt = radio.read_text(encoding="utf-8", errors="ignore")
               rtxt = re.sub(r"(gEeprom\.F_LOCK\s*!=\s*F_LOCK_NONE)", "0", rtxt)
+              rtxt = re.sub(
+                  r"(bool\s+TX_freq_check_permission\s*\([^)]*\)\s*\{)",
+                  r"\1\n    return (Frequency >= 1800000u && Frequency <= 130000000u);",
+                  rtxt,
+                  count=1,
+              )
               radio.write_text(rtxt, encoding="utf-8")
 
           # Чистый экран запуска: только строка версии US8ITA v1.0 без напряжения
