@@ -80,7 +80,7 @@ jobs:
           cd src
           make -j"$(nproc)" \
             ENABLE_TX_WHEN_AM=1 \
-            ENABLE_FMRADIO=0 \
+            ENABLE_FMRADIO=1 \
             ENABLE_NOAA=0 \
             ENABLE_ALARM=0 \
             ENABLE_AIRCOPY=0
