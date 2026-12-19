@@ -56,13 +56,13 @@ jobs:
           pack += """
           #ifndef US8ITA_RUNTIME_HOOKS_DEFINED
           #define US8ITA_RUNTIME_HOOKS_DEFINED
-          static volatile uint8_t  gUs8itaDsbActive  = 0;
-          static volatile uint32_t gUs8itaTxFreq10hz = 0;
-          static uint16_t          gUs8itaVoxHold    = 0;
+          static __attribute__((unused)) volatile uint8_t  gUs8itaDsbActive  = 0;
+          static __attribute__((unused)) volatile uint32_t gUs8itaTxFreq10hz = 0;
+          static __attribute__((unused)) uint16_t          gUs8itaVoxHold    = 0;
           #endif
           """
 
-          for folder in ("src/app", "src/App", "src/ui", "src/App/ui"):
+          for folder in ("src", "src/app", "src/App", "src/ui", "src/App/ui"):
               d = Path(folder)
               d.mkdir(parents=True, exist_ok=True)
               (d / "us8ita_pack.h").write_text(pack, encoding="utf-8")
@@ -73,7 +73,7 @@ jobs:
                       return p
               return None
 
-          def inject_include(path):
+          def inject_include(path, extra_line=""):
               if not path:
                   return False
               txt = path.read_text(encoding="utf-8", errors="ignore")
@@ -91,7 +91,8 @@ jobs:
                       depth -= 1
                   elif depth == 0 and s.startswith("#include"):
                       insert_at = i + 1
-              lines.insert(insert_at, inc + "\n")
+              block = inc + "\n" + (extra_line + "\n" if extra_line else "")
+              lines.insert(insert_at, block)
               path.write_text("".join(lines), encoding="utf-8")
               return True
 
@@ -112,9 +113,9 @@ jobs:
               print(f"welcome.c patched: {n}")
 
           main_c = find_file("ui/main.c")
-          if inject_include(main_c):
+          if inject_include(main_c, "static void US8ITA_DrawTxBanner(uint8_t is_dsb);"):
               txt = main_c.read_text(encoding="utf-8", errors="ignore")
-              if "US8ITA_DrawTxBanner" not in txt:
+              if "static void US8ITA_DrawTxBanner(uint8_t is_dsb)\n{" not in txt:
                   helper = (
                       "\nstatic void US8ITA_DrawTxBanner(uint8_t is_dsb)\n"
                       "{\n"
