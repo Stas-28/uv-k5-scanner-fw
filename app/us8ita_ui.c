@@ -72,14 +72,17 @@ SimpleRadioState_t gRadio = {
     .tx_freq_10hz = 14550000
 };
 
-#define SPEC_BINS   64
-#define SPEC_TOP_Y  22
-#define SPEC_BOT_Y  62
+// Геометрия и буфер спектра F4HWN / egzumer (128 отсчётов по ширине экрана)
+#define F4_STEPS_COUNT  128u
+#define SPEC_TOP_Y      22u
+#define SPEC_BOT_Y      62u
+#define SPEC_HEIGHT     (SPEC_BOT_Y - SPEC_TOP_Y)
 
-static uint16_t s_vox_hold    = 0;
-static uint16_t s_noise_floor = 45u;
-static uint8_t  s_spec_h[SPEC_BINS];
-static bool     s_rx_is_open  = false;
+static uint16_t s_vox_hold = 0;
+static uint16_t rssiHistory[F4_STEPS_COUNT];
+static uint16_t rssiMin = 60u;
+static uint16_t rssiMax = 160u;
+static bool     s_rx_is_open = false;
 
 static const uint8_t FONT5X7[][5] = {
     {0x00,0x00,0x00,0x00,0x00}, // ' ' (32)
@@ -185,10 +188,37 @@ static bool is_native_vhf_uhf_tx(uint32_t f)
     return (f >= 13600000u && f <= 17400000u) || (f >= 40000000u && f <= 47000000u);
 }
 
-static void spectrum_set_f(uint32_t f)
+// Штатная перестройка частоты спектра F4HWN / egzumer: SetFrequency + перезапуск VCO через REG_30
+static void SetF(uint32_t f)
 {
+    BK4819_SelectFilter(f);
     BK4819_SetFrequency(f);
+    BK4819_WriteRegister(BK4819_REG_30, 0x0000u);
     BK4819_WriteRegister(BK4819_REG_30, 0xBFF1u);
+}
+
+// Штатное чтение RSSI после перестройки VCO (как в F4HWN / egzumer)
+static uint16_t GetRssi(void)
+{
+    SYSTEM_DelayMs(1);
+    return BK4819_GetRSSI();
+}
+
+static uint8_t Rssi2Y(uint16_t rssi)
+{
+    uint16_t lo = rssiMin;
+    uint16_t hi = rssiMax;
+    if (hi <= lo + 16u) {
+        hi = lo + 16u;
+    }
+    if (rssi <= lo) {
+        return (uint8_t)SPEC_BOT_Y;
+    }
+    if (rssi >= hi) {
+        return (uint8_t)SPEC_TOP_Y;
+    }
+    uint32_t scaled = ((uint32_t)(rssi - lo) * SPEC_HEIGHT) / (uint32_t)(hi - lo);
+    return (uint8_t)(SPEC_BOT_Y - scaled);
 }
 
 static void toggle_rx(bool on)
@@ -226,7 +256,7 @@ static void sync_to_native_vfo(void)
     gCurrentVfo = info;
     RADIO_ConfigureSquelchAndOutputPower(info);
     RADIO_SetupRegisters(true);
-    spectrum_set_f(gRadio.freq_10hz);
+    SetF(gRadio.freq_10hz);
 }
 
 static int16_t rssi_to_dbm(uint16_t rssi)
@@ -254,23 +284,6 @@ static bool is_peak_above_sql(uint16_t rssi, bool already_open)
     return rssi >= thr;
 }
 
-static uint8_t rssi_to_bar_height(uint16_t rssi)
-{
-    const uint16_t max_h = (uint16_t)(SPEC_BOT_Y - SPEC_TOP_Y - 1u);
-    uint16_t base = (s_noise_floor > 6u) ? (uint16_t)(s_noise_floor - 6u) : 0u;
-    if (rssi <= base) {
-        return 2u;
-    }
-    uint16_t h = (uint16_t)(((uint32_t)(rssi - base) * max_h) / 110u);
-    if (h < 2u) {
-        h = 2u;
-    }
-    if (h > max_h) {
-        h = max_h;
-    }
-    return (uint8_t)h;
-}
-
 static uint32_t fine_tune_peak(uint32_t approx_freq, uint32_t step)
 {
     if (step == 0u) {
@@ -285,9 +298,8 @@ static uint32_t fine_tune_peak(uint32_t approx_freq, uint32_t step)
         if (cand < 1800000 || cand > 130000000) {
             continue;
         }
-        spectrum_set_f((uint32_t)cand);
-        SYSTEM_DelayMs(6);
-        uint16_t r = BK4819_GetRSSI();
+        SetF((uint32_t)cand);
+        uint16_t r = GetRssi();
         if (r > best_r) {
             best_r = r;
             best_f = (uint32_t)cand;
@@ -348,11 +360,20 @@ static void draw_s_meter_bar(uint16_t rssi)
 
 static void draw_sql_line(void)
 {
-    uint8_t h = (gRadio.sql_level == 0) ? 2u : rssi_to_bar_height(sql_threshold_rssi());
-    uint8_t y = (uint8_t)(SPEC_BOT_Y - h);
+    uint8_t y = (gRadio.sql_level == 0) ? (uint8_t)SPEC_BOT_Y : Rssi2Y(sql_threshold_rssi());
     for (uint8_t x = 0; x < 128u; x += 4u) {
         set_pixel(x, y);
         set_pixel((uint8_t)(x + 1u), y);
+    }
+}
+
+static void DrawSpectrum(void)
+{
+    for (uint8_t i = 0; i < F4_STEPS_COUNT; i++) {
+        uint8_t y0 = Rssi2Y(rssiHistory[i]);
+        for (uint8_t y = y0; y <= SPEC_BOT_Y; y++) {
+            set_pixel(i, y);
+        }
     }
 }
 
@@ -572,11 +593,10 @@ static void run_native_tx(void)
             bk4819_enter_dsb_tx(gCurrentVfo->TXP_CalculatedSetting, txf);
         }
     } else {
-        BK4819_ToggleGpioOut(BK4819_GPIO0_PIN28_RX_ENABLE, false);
+        BK4819_SelectFilter(txf);
         BK4819_SetFrequency(txf);
         us8ita_apply_bw(use_dsb, gRadio.fm_bw_idx, 1200u);
         BK4819_PrepareTransmit();
-        SYSTEM_DelayMs(10);
         BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, true);
         BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, true);
         if (use_dsb) {
@@ -584,7 +604,6 @@ static void run_native_tx(void)
         } else {
             BK4819_SetupPowerAmplifier(bias, txf);
         }
-        BK4819_TransmitTone(false, 0);
     }
     draw_tx_overlay(gRadio.mod, use_dsb != 0);
 
@@ -600,7 +619,6 @@ static void run_native_tx(void)
     }
     BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, false);
     BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, false);
-    BK4819_ToggleGpioOut(BK4819_GPIO0_PIN28_RX_ENABLE, true);
     BK4819_SetupPowerAmplifier(0, 0);
     FUNCTION_Select(FUNCTION_FOREGROUND);
     sync_to_native_vfo();
@@ -617,13 +635,15 @@ void US8ITA_RunSpectrum(void)
         gRadio.sql_level    = gEeprom.SQUELCH_LEVEL % 10;
     }
 
-    uint8_t  peak_idx    = SPEC_BINS / 2;
+    uint8_t  peak_idx    = F4_STEPS_COUNT / 2u;
     uint8_t  hold_ticks  = 0;
     bool     listening   = false;
     uint32_t listen_freq = gRadio.freq_10hz;
 
+    memset(rssiHistory, 0, sizeof(rssiHistory));
     s_rx_is_open = false;
     sync_to_native_vfo();
+    BK4819_RX_TurnOn();
     toggle_rx(false);
     SYSTEM_DelayMs(120);
 
@@ -645,8 +665,8 @@ void US8ITA_RunSpectrum(void)
         uint16_t active_rssi = 0;
 
         if (listening) {
-            active_rssi = BK4819_GetRSSI();
-            s_spec_h[peak_idx] = rssi_to_bar_height(active_rssi);
+            active_rssi = GetRssi();
+            rssiHistory[peak_idx] = active_rssi;
             if (is_peak_above_sql(active_rssi, true)) {
                 hold_ticks = 20;
             } else if (hold_ticks > 0) {
@@ -659,19 +679,17 @@ void US8ITA_RunSpectrum(void)
             toggle_rx(false);
             uint32_t span      = f_end - f_start;
             uint16_t peak_rssi = 0;
+            uint16_t sweep_min = 0xFFFFu;
             uint32_t peak_freq = gRadio.freq_10hz;
-            uint8_t  best_i    = SPEC_BINS / 2;
-            uint16_t raw_rssi[SPEC_BINS];
-            uint16_t min_rssi  = 0xFFFFu;
+            uint8_t  best_i    = F4_STEPS_COUNT / 2u;
 
-            for (uint8_t i = 0; i < SPEC_BINS; i++) {
-                uint32_t f = f_start + ((span * i) / (SPEC_BINS - 1u));
-                spectrum_set_f(f);
-                SYSTEM_DelayMs(8);
-                uint16_t rssi = BK4819_GetRSSI();
-                raw_rssi[i] = rssi;
-                if (rssi < min_rssi) {
-                    min_rssi = rssi;
+            for (uint8_t i = 0; i < F4_STEPS_COUNT; i++) {
+                uint32_t f = f_start + ((span * i) / (F4_STEPS_COUNT - 1u));
+                SetF(f);
+                uint16_t rssi = GetRssi();
+                rssiHistory[i] = rssi;
+                if (rssi < sweep_min) {
+                    sweep_min = rssi;
                 }
                 if (rssi > peak_rssi) {
                     peak_rssi = rssi;
@@ -680,12 +698,11 @@ void US8ITA_RunSpectrum(void)
                 }
             }
 
-            if (min_rssi < 0xFFFFu) {
-                s_noise_floor = (uint16_t)((s_noise_floor * 3u + min_rssi) / 4u);
+            if (sweep_min < 0xFFFFu) {
+                rssiMin = (sweep_min > 4u) ? (uint16_t)(sweep_min - 4u) : 0u;
             }
-            for (uint8_t i = 0; i < SPEC_BINS; i++) {
-                s_spec_h[i] = rssi_to_bar_height(raw_rssi[i]);
-            }
+            uint16_t target_max = (peak_rssi > rssiMin + 40u) ? (uint16_t)(peak_rssi + 8u) : (uint16_t)(rssiMin + 40u);
+            rssiMax = target_max;
 
             peak_idx    = best_i;
             active_rssi = peak_rssi;
@@ -697,15 +714,14 @@ void US8ITA_RunSpectrum(void)
                     : fine_tune_peak(peak_freq, step);
                 listen_freq         = tuned;
                 gRadio.tx_freq_10hz = tuned;
-                spectrum_set_f(listen_freq);
-                SYSTEM_DelayMs(8);
-                active_rssi        = BK4819_GetRSSI();
-                s_spec_h[peak_idx] = rssi_to_bar_height(active_rssi);
-                listening          = true;
-                hold_ticks         = 20;
+                SetF(listen_freq);
+                active_rssi           = GetRssi();
+                rssiHistory[peak_idx] = active_rssi;
+                listening             = true;
+                hold_ticks            = 20;
                 toggle_rx(true);
             } else {
-                spectrum_set_f(gRadio.freq_10hz);
+                SetF(gRadio.freq_10hz);
             }
         }
 
@@ -737,24 +753,15 @@ void US8ITA_RunSpectrum(void)
         draw_line_small(mid, 1, false);
 
         draw_s_meter_bar(active_rssi);
-
-        for (uint8_t i = 0; i < SPEC_BINS; i++) {
-            uint8_t h  = s_spec_h[i];
-            uint8_t x0 = (uint8_t)(i * 2u);
-            for (uint8_t y = (uint8_t)(SPEC_BOT_Y - h); y < SPEC_BOT_Y; y++) {
-                set_pixel(x0, y);
-            }
-        }
-
+        DrawSpectrum();
         draw_sql_line();
 
-        uint8_t px = (uint8_t)(peak_idx * 2u);
-        set_pixel(px, 21);
-        if (px > 0u) {
-            set_pixel((uint8_t)(px - 1u), 20);
+        set_pixel(peak_idx, 21);
+        if (peak_idx > 0u) {
+            set_pixel((uint8_t)(peak_idx - 1u), 20);
         }
-        if (px < 127u) {
-            set_pixel((uint8_t)(px + 1u), 20);
+        if (peak_idx < 127u) {
+            set_pixel((uint8_t)(peak_idx + 1u), 20);
         }
 
         ST7565_BlitFullScreen();
