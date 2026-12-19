@@ -72,11 +72,17 @@ jobs:
         run: |
           cd src
           make -j"$(nproc)" ENABLE_TX_WHEN_AM=1 ENABLE_ALARM=0 ENABLE_AIRCOPY=0
-          BIN_FOUND="$(find . -maxdepth 2 -name '*.packed.bin' | head -n 1)"
-          if [ -z "$BIN_FOUND" ]; then
-            BIN_FOUND="firmware.bin"
+          PACKED="$(find . -name '*.packed.bin' | head -n 1)"
+          if [ -z "$PACKED" ] && [ -f fw-pack.py ]; then
+            python3 fw-pack.py firmware.bin "US8ITA-1.0" firmware.packed.bin
+            PACKED="firmware.packed.bin"
           fi
-          cp "$BIN_FOUND" ../uv_k5_scanner_v1.bin
+          if [ -z "$PACKED" ]; then
+            echo "ERROR: packed firmware not generated"
+            exit 1
+          fi
+          ls -lh "$PACKED"
+          cp "$PACKED" ../uv_k5_scanner_v1.bin
 
       - name: Выгрузить готовый .bin в артефакты
         uses: actions/upload-artifact@v4
