@@ -100,8 +100,9 @@ static const uint32_t US8ITA_HALF_SPANS[] = {
     500000  // ±5.00 МГц
 };
 
-// Предзаписанные каналы памяти (ячейки 0..24 из 200)
+// Предзаписанные каналы памяти (ячейки 0..24 из 200; индекс 0 = VHF CALL 145.500)
 static const Us8itaPreset_t US8ITA_PRESETS[] = {
+    { 14550000, 14550000, MOD_FM, "VHF CALL"  },
     { 25555000, 29655000, MOD_FM, "SAT 255.5" },
     { 25385000, 29485000, MOD_FM, "SAT 253.8" },
     { 25215000, 29315000, MOD_FM, "SAT 252.1" },
@@ -117,7 +118,6 @@ static const Us8itaPreset_t US8ITA_PRESETS[] = {
     { 26705000, 30805000, MOD_FM, "SAT 267.0" },
     { 26815000, 30915000, MOD_FM, "SAT 268.1" },
     { 26925000, 31025000, MOD_FM, "SAT 269.2" },
-    { 14550000, 14550000, MOD_FM, "VHF CALL"  },
     { 14580000, 14580000, MOD_FM, "ISS RX"    },
     { 14582500, 14582500, MOD_FM, "ISS APRS"  },
     { 43350000, 43350000, MOD_FM, "UHF CALL"  },
