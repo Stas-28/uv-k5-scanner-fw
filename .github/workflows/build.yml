@@ -36,10 +36,6 @@ jobs:
                   1,
               )
           pack = pack.replace("BK4819_REG_40", "(BK4819_REGISTER_t)0x40")
-          pack = pack.replace(
-              "BK4819_SetFilterBandwidth((BK4819_FilterBandwidth_t)p->rx_bw_enum);",
-              "BK4819_SetFilterBandwidth((BK4819_FilterBandwidth_t)p->rx_bw_enum, false);",
-          )
           for d in (Path("src"), Path("src/app"), Path("src/ui")):
               d.mkdir(parents=True, exist_ok=True)
               (d / "us8ita_pack.h").write_text(pack, encoding="utf-8")
