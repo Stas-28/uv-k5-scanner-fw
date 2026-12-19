@@ -28,9 +28,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-arm-none-eabi cmake ninja-build python3 git patch
 
-      - name: Скачать базовые исходники (${{ matrix.target }})
+      - name: Скачать базовые исходники
+        env:
+          REPO_PATH: ${{ matrix.repo_path }}
         run: |
-          git clone --depth 1 "https://github.com{{ matrix.repo_path }}" src
+          URL="https://github.com"
+          git clone --depth 1 "${URL}/${REPO_PATH}" src
 
       - name: Подключить модуль и патч
         run: |
@@ -71,4 +74,3 @@ jobs:
         with:
           name: firmware-${{ matrix.target }}
           path: ${{ matrix.out_name }}
-
