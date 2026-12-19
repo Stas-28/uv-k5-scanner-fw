@@ -1,0 +1,62 @@
+name: Build UV-K5 Firmware (V1 and V3)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: v1
+            repo_path: armel/uv-k5-firmware-custom.git
+            out_name: uv_k5_scanner_v1.bin
+          - target: v3
+            repo_path: armel/uv-k1-k5v3-firmware-custom.git
+            out_name: uv_k5_scanner_v3.bin
+
+    steps:
+      - name: Загрузить наши файлы прошивки
+        uses: actions/checkout@v4
+
+      - name: Установить компилятор ARM GCC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi python3 git
+
+      - name: Скачать базовые исходники (${{ matrix.target }})
+        run: |
+          git clone --depth 1 "https://github.com/${{ matrix.repo_path }}" src
+
+      - name: Подключить модуль и патч
+        run: |
+          cp app/us8ita_pack.h src/app/us8ita_pack.h
+          cd src
+          git apply --fuzz=3 ../us8ita_v1_v3.patch
+
+      - name: Собрать бинарный файл
+        run: |
+          cd src
+          make -j"$(nproc)" \
+            ENABLE_SPECTRUM=1 \
+            ENABLE_WIDE_RX=1 \
+            ENABLE_TX_WHEN_AM=1 \
+            ENABLE_SCAN_RANGES=1 \
+            ENABLE_ALARM=0 \
+            ENABLE_DTMF_CALLING=0 \
+            ENABLE_AIRCOPY=0
+          BIN_FOUND="$(find . -maxdepth 2 -name '*.packed.bin' | head -n 1)"
+          if [ -z "$BIN_FOUND" ]; then
+            BIN_FOUND="$(find . -maxdepth 2 -name 'firmware.bin' | head -n 1)"
+          fi
+          cp "$BIN_FOUND" "../${{ matrix.out_name }}"
+
+      - name: Выгрузить готовый .bin в артефакты
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.target }}
+          path: ${{ matrix.out_name }}
