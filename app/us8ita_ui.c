@@ -81,6 +81,7 @@ static uint16_t s_vox_hold = 0;
 static uint16_t rssiHistory[SPEC_BINS];
 static uint16_t rssiMin = 40u;
 static uint16_t rssiMax = 80u;
+static uint16_t s_lock_thr = 0u;
 static bool     s_rx_is_open = false;
 
 static const uint8_t FONT5X7[][5] = {
@@ -266,7 +267,7 @@ static uint16_t sql_threshold_rssi(void)
     if (gRadio.sql_level == 0) {
         return 0u;
     }
-    return (uint16_t)(rssiMin + 8u + (uint16_t)gRadio.sql_level * 10u);
+    return (uint16_t)(rssiMin + 24u + (uint16_t)gRadio.sql_level * 14u);
 }
 
 static bool is_peak_above_sql(uint16_t rssi, bool already_open)
@@ -275,8 +276,8 @@ static bool is_peak_above_sql(uint16_t rssi, bool already_open)
         return false;
     }
     uint16_t thr = sql_threshold_rssi();
-    if (already_open && thr > 4u) {
-        thr -= 4u;
+    if (already_open && s_lock_thr > thr) {
+        thr = s_lock_thr;
     }
     return rssi >= thr;
 }
@@ -648,6 +649,7 @@ void US8ITA_RunSpectrum(void)
 
     memset(rssiHistory, 0, sizeof(rssiHistory));
     s_rx_is_open = false;
+    s_lock_thr   = 0u;
     sync_to_native_vfo();
     toggle_rx(false);
     SYSTEM_DelayMs(120);
@@ -673,11 +675,12 @@ void US8ITA_RunSpectrum(void)
             active_rssi = GetRssi();
             rssiHistory[peak_idx] = active_rssi;
             if (is_peak_above_sql(active_rssi, true)) {
-                hold_ticks = 8;
+                hold_ticks = 6;
             } else if (hold_ticks > 0) {
                 hold_ticks--;
             } else {
                 rssiHistory[peak_idx] = rssiMin;
+                s_lock_thr = 0u;
                 listening = false;
                 toggle_rx(false);
             }
@@ -715,6 +718,7 @@ void US8ITA_RunSpectrum(void)
             active_rssi = peak_rssi;
 
             if (is_peak_above_sql(peak_rssi, false)) {
+                uint16_t thr  = sql_threshold_rssi();
                 uint32_t step = STEP_TABLE_10HZ[gRadio.step_idx % 7];
                 uint32_t tuned = (gRadio.sql_level == 0)
                     ? gRadio.freq_10hz
@@ -724,9 +728,16 @@ void US8ITA_RunSpectrum(void)
                 SetF(listen_freq);
                 active_rssi           = GetRssi();
                 rssiHistory[peak_idx] = active_rssi;
-                listening             = true;
-                hold_ticks            = 8;
-                toggle_rx(true);
+                if (active_rssi >= thr) {
+                    s_lock_thr = (uint16_t)(((uint32_t)thr + (uint32_t)active_rssi) / 2u);
+                    listening  = true;
+                    hold_ticks = 6;
+                    toggle_rx(true);
+                } else {
+                    rssiHistory[peak_idx] = rssiMin;
+                    s_lock_thr = 0u;
+                    SetF(gRadio.freq_10hz);
+                }
             } else {
                 SetF(gRadio.freq_10hz);
             }
@@ -775,14 +786,16 @@ void US8ITA_RunSpectrum(void)
         ST7565_BlitFullScreen();
 
         if (is_ptt_pressed() || us8ita_vox_should_trigger(gRadio.vox_level, &s_vox_hold)) {
-            listening = false;
+            listening  = false;
+            s_lock_thr = 0u;
             run_native_tx();
             continue;
         }
 
         KEY_Code_t k = KEYBOARD_Poll();
         if (k == KEY_F) {
-            listening = false;
+            listening  = false;
+            s_lock_thr = 0u;
             if (run_direct_freq_input()) {
                 listen_freq = gRadio.freq_10hz;
             }
@@ -791,12 +804,18 @@ void US8ITA_RunSpectrum(void)
                 gRadio.sql_level++;
             }
             gEeprom.SQUELCH_LEVEL = gRadio.sql_level;
+            s_lock_thr = 0u;
+            listening  = false;
+            toggle_rx(false);
             SYSTEM_DelayMs(130);
         } else if (k == KEY_7) {
             if (gRadio.sql_level > 0u) {
                 gRadio.sql_level--;
             }
             gEeprom.SQUELCH_LEVEL = gRadio.sql_level;
+            s_lock_thr = 0u;
+            listening  = false;
+            toggle_rx(false);
             SYSTEM_DelayMs(130);
         } else if (k == KEY_5) {
             gRadio.pwr_idx = (uint8_t)((gRadio.pwr_idx + 1u) % 3u);
@@ -823,6 +842,7 @@ void US8ITA_RunSpectrum(void)
             gRadio.spec_mode   = SPEC_MODE_CENTER;
             gRadio.show_preset = 0;
             listening          = false;
+            s_lock_thr         = 0u;
             toggle_rx(false);
             SYSTEM_DelayMs(140);
         } else if (k == KEY_6) {
@@ -832,10 +852,12 @@ void US8ITA_RunSpectrum(void)
             gRadio.spec_mode   = SPEC_MODE_CENTER;
             gRadio.show_preset = 0;
             listening          = false;
+            s_lock_thr         = 0u;
             toggle_rx(false);
             SYSTEM_DelayMs(140);
         } else if (k == KEY_MENU) {
-            listening = false;
+            listening  = false;
+            s_lock_thr = 0u;
             US8ITA_RunSimpleMenu();
         } else if (k == KEY_UP) {
             uint32_t st = STEP_TABLE_10HZ[gRadio.step_idx % 7];
@@ -847,6 +869,7 @@ void US8ITA_RunSpectrum(void)
             gRadio.spec_mode    = SPEC_MODE_CENTER;
             gRadio.show_preset  = 0;
             listening           = false;
+            s_lock_thr          = 0u;
             toggle_rx(false);
             sync_to_native_vfo();
             SYSTEM_DelayMs(60);
@@ -860,6 +883,7 @@ void US8ITA_RunSpectrum(void)
             gRadio.spec_mode    = SPEC_MODE_CENTER;
             gRadio.show_preset  = 0;
             listening           = false;
+            s_lock_thr          = 0u;
             toggle_rx(false);
             sync_to_native_vfo();
             SYSTEM_DelayMs(60);
@@ -880,6 +904,7 @@ void US8ITA_RunSpectrum(void)
             gRadio.spec_mode    = SPEC_MODE_CENTER;
             gRadio.show_preset  = 1;
             listening           = false;
+            s_lock_thr          = 0u;
             toggle_rx(false);
             sync_to_native_vfo();
             SYSTEM_DelayMs(160);
