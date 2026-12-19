@@ -21,11 +21,11 @@ typedef struct {
     uint8_t  show_preset;  // 1 = показывать имя канала в верхней строке
     uint8_t  mod;          // MOD_FM / MOD_AM / MOD_USB
     uint8_t  step_idx;     // 0..6
-    uint8_t  fm_bw_idx;    // 0: 25K, 1: 12.5, 2: 6.25 (для DSB всегда ±3 кГц = 6.0K)
+    uint8_t  fm_bw_idx;    // 0: 25K, 1: 12.5, 2: 6.25
     uint8_t  sql_level;    // 0..9
     uint8_t  vox_level;    // 0 = OFF, 1..10
     uint8_t  scan_active;  // 0 = стоп, 1 = автопоиск
-    uint8_t  tx_policy;    // TX_POLICY_DSB_EXP (0, по умолчанию) или TX_POLICY_AUTO_FM (1)
+    uint8_t  tx_policy;    // TX_POLICY_AUTO_FM (1, чистый TX) или TX_POLICY_DSB_EXP (0)
     uint8_t  pwr_idx;      // 0 = LOW, 1 = MID, 2 = HIGH
     uint8_t  spec_mode;    // SPEC_MODE_BAND (0) или SPEC_MODE_CENTER (1)
     uint8_t  span_idx;     // 0..4 (±250 кГц .. ±5.0 МГц)
@@ -57,12 +57,12 @@ SimpleRadioState_t gRadio = {
     .preset_idx   = 0,
     .show_preset  = 1,
     .mod          = MOD_FM,
-    .step_idx     = 6,
-    .fm_bw_idx    = FM_BW_25K,
-    .sql_level    = 3,
+    .step_idx     = 5,
+    .fm_bw_idx    = FM_BW_12K5,
+    .sql_level    = 4,
     .vox_level    = US8ITA_VOX_OFF,
     .scan_active  = 0,
-    .tx_policy    = TX_POLICY_DSB_EXP,
+    .tx_policy    = TX_POLICY_AUTO_FM,
     .pwr_idx      = 2,
     .spec_mode    = SPEC_MODE_BAND,
     .span_idx     = 1,
@@ -71,8 +71,12 @@ SimpleRadioState_t gRadio = {
     .tx_freq_10hz = 14550000
 };
 
+#define SPEC_BINS   32
+#define SPEC_TOP_Y  22
+#define SPEC_BOT_Y  62
+
 static uint16_t s_vox_hold = 0;
-static uint8_t  s_spec_bars[64];
+static uint8_t  s_spec_h[SPEC_BINS];
 
 // Компактный однострочный шрифт 5x7 (5 колонок, 1 страница 8 px высоты)
 static const uint8_t FONT5X7[][5] = {
@@ -218,14 +222,34 @@ static int16_t rssi_to_dbm(uint16_t rssi)
     return (int16_t)(rssi / 2u) - 160;
 }
 
+static int16_t sql_threshold_dbm(void)
+{
+    if (gRadio.sql_level == 0) {
+        return -145;
+    }
+    // SQL 1..9: от -122 до -74 dBm (шаг 6 дБ)
+    return -128 + (int16_t)gRadio.sql_level * 6;
+}
+
 static bool is_squelch_open_for_rssi(uint16_t rssi)
 {
     if (gRadio.sql_level == 0) {
         return true;
     }
-    int16_t dbm = rssi_to_dbm(rssi);
-    int16_t thr_dbm = -128 + (int16_t)gRadio.sql_level * 6;
-    return dbm >= thr_dbm;
+    return rssi_to_dbm(rssi) >= sql_threshold_dbm();
+}
+
+// Единая шкала высоты столбика и линейки SQL: от -140 dBm (1 px) до -60 dBm (39 px)
+static uint8_t dbm_to_bar_height(int16_t dbm)
+{
+    int16_t h = ((dbm + 140) * (SPEC_BOT_Y - SPEC_TOP_Y - 1)) / 80;
+    if (h < 1) {
+        h = 1;
+    }
+    if (h > (SPEC_BOT_Y - SPEC_TOP_Y - 1)) {
+        h = SPEC_BOT_Y - SPEC_TOP_Y - 1;
+    }
+    return (uint8_t)h;
 }
 
 static void format_s_meter(uint16_t rssi, char *out, size_t len)
@@ -278,21 +302,14 @@ static void draw_s_meter_bar(uint16_t rssi)
     }
 }
 
-// Линия порога шумодава поперёк графика спектра (чтобы визуально видеть уровень SQL)
+// Чёткая пунктирная линейка шумодава в той же шкале дБм, что и столбики панорамы
 static void draw_sql_line(void)
 {
-    if (gRadio.sql_level == 0) {
-        return;
-    }
-    int16_t thr_dbm  = -128 + (int16_t)gRadio.sql_level * 6;
-    uint16_t thr_rssi = (uint16_t)((thr_dbm + 160) * 2);
-    uint8_t h = (thr_rssi > 40u) ? (uint8_t)((thr_rssi - 40u) / 4u) : 1u;
-    if (h > 40u) {
-        h = 40u;
-    }
-    uint8_t y = (uint8_t)(62u - h);
+    uint8_t h = (gRadio.sql_level == 0) ? 1u : dbm_to_bar_height(sql_threshold_dbm());
+    uint8_t y = (uint8_t)(SPEC_BOT_Y - h);
     for (uint8_t x = 0; x < 128u; x += 4u) {
         set_pixel(x, y);
+        set_pixel((uint8_t)(x + 1u), y);
     }
 }
 
@@ -349,7 +366,7 @@ void SimpleMenu_Adjust(uint8_t item_idx, int8_t delta)
     case 6: // SCAN
         gRadio.scan_active ^= 1u;
         break;
-    case 7: // TX MODE: DSB 6K <-> AUTO FM
+    case 7: // TX MODE: AUTO FM <-> DSB 6K
         gRadio.tx_policy ^= 1u;
         break;
     case 8: // PWR: LOW / MID / HIGH
@@ -434,7 +451,7 @@ void US8ITA_RunSimpleMenu(void)
     }
 }
 
-// Передача на любой частоте 18–1300 МГц (включая 27 МГц и SATCOM, кроме провала 630–840 МГц)
+// Чистая передача через родной тракт на 136-174/400-470 и прямой запуск PA вне их
 static void run_native_tx(void)
 {
     uint32_t txf = gRadio.tx_freq_10hz ? gRadio.tx_freq_10hz : gRadio.freq_10hz;
@@ -452,9 +469,8 @@ static void run_native_tx(void)
     if (is_native_vhf_uhf_tx(txf)) {
         FUNCTION_Select(FUNCTION_TRANSMIT);
         RADIO_SetTxParameters();
-        bias = gCurrentVfo->TXP_CalculatedSetting;
         if (use_dsb) {
-            bk4819_enter_dsb_tx(bias, txf);
+            bk4819_enter_dsb_tx(gCurrentVfo->TXP_CalculatedSetting, txf);
         }
     } else {
         BK4819_SetFrequency(txf);
@@ -498,15 +514,15 @@ void US8ITA_RunSpectrum(void)
         gRadio.sql_level    = gEeprom.SQUELCH_LEVEL % 10;
     }
 
-    uint32_t digits_khz = 0;
-    uint8_t  digit_cnt  = 0;
-    uint8_t  peak_idx   = 32;
-    uint8_t  hold_ticks = 0;
-    bool     listening  = false;
+    uint32_t digits_khz  = 0;
+    uint8_t  digit_cnt   = 0;
+    uint8_t  peak_idx    = SPEC_BINS / 2;
+    uint8_t  hold_ticks  = 0;
+    bool     listening   = false;
     uint32_t listen_freq = gRadio.freq_10hz;
 
     sync_to_native_vfo();
-    SYSTEM_DelayMs(180);
+    SYSTEM_DelayMs(150);
 
     while (1) {
         uint32_t f_start = 0;
@@ -526,10 +542,9 @@ void US8ITA_RunSpectrum(void)
         uint16_t active_rssi = 0;
 
         if (listening) {
-            // Стоим на пойманном пике и слушаем, не дёргая синтезатор
             active_rssi = BK4819_GetRSSI();
             if (is_squelch_open_for_rssi(active_rssi)) {
-                hold_ticks = 30; // ~1.5 с удержания после окончания передачи
+                hold_ticks = 12;
                 set_rx_audio(true);
             } else if (hold_ticks > 0) {
                 hold_ticks--;
@@ -538,23 +553,19 @@ void US8ITA_RunSpectrum(void)
                 set_rx_audio(false);
             }
         } else {
-            // Классический свип по 64 точкам с поиском максимального пика выше порога SQL
+            // Быстрый проход по 32 бинам (по 4 px ширины) без подвисания интерфейса
             set_rx_audio(false);
             uint32_t span      = f_end - f_start;
             uint16_t peak_rssi = 0;
             uint32_t peak_freq = gRadio.freq_10hz;
-            uint8_t  best_i    = 32;
+            uint8_t  best_i    = SPEC_BINS / 2;
 
-            for (uint8_t i = 0; i < 64; i++) {
-                uint32_t f = f_start + ((span * i) / 63u);
+            for (uint8_t i = 0; i < SPEC_BINS; i++) {
+                uint32_t f = f_start + ((span * i) / (SPEC_BINS - 1u));
                 BK4819_SetFrequency(f);
-                SYSTEM_DelayMs(2);
+                SYSTEM_DelayMs(1);
                 uint16_t rssi = BK4819_GetRSSI();
-                uint8_t h = (rssi > 40u) ? (uint8_t)((rssi - 40u) / 4u) : 1u;
-                if (h > 40u) {
-                    h = 40u;
-                }
-                s_spec_bars[i] = h;
+                s_spec_h[i] = dbm_to_bar_height(rssi_to_dbm(rssi));
                 if (rssi > peak_rssi) {
                     peak_rssi = rssi;
                     peak_freq = f;
@@ -565,8 +576,7 @@ void US8ITA_RunSpectrum(void)
             peak_idx    = best_i;
             active_rssi = peak_rssi;
 
-            // Если пик превысил порог шумодава — встаём на него и открываем приём
-            if (digit_cnt == 0 && is_squelch_open_for_rssi(peak_rssi)) {
+            if (digit_cnt == 0 && gRadio.sql_level > 0 && is_squelch_open_for_rssi(peak_rssi)) {
                 uint32_t step = STEP_TABLE_10HZ[gRadio.step_idx % 7];
                 if (step > 0u) {
                     peak_freq = ((peak_freq + step / 2u) / step) * step;
@@ -575,9 +585,9 @@ void US8ITA_RunSpectrum(void)
                 gRadio.tx_freq_10hz = peak_freq;
                 BK4819_SetFrequency(listen_freq);
                 BK4819_RX_TurnOn();
-                SYSTEM_DelayMs(3);
+                SYSTEM_DelayMs(2);
                 listening  = true;
-                hold_ticks = 30;
+                hold_ticks = 12;
                 set_rx_audio(true);
             } else {
                 BK4819_SetFrequency(gRadio.freq_10hz);
@@ -588,7 +598,6 @@ void US8ITA_RunSpectrum(void)
         uint8_t is_dsb = (gRadio.mod != MOD_FM && gRadio.tx_policy == TX_POLICY_DSB_EXP) ? 1u : 0u;
         memset(gFrameBuffer, 0, sizeof(gFrameBuffer));
 
-        // Строка 0: статус RX при захвате пика или имя канала/диапазона + модуляция + полоса + мощность
         char top[24];
         const char *tag;
         if (listening) {
@@ -607,7 +616,6 @@ void US8ITA_RunSpectrum(void)
                  PWR_CHAR[gRadio.pwr_idx % 3]);
         draw_line_small(top, 0, false);
 
-        // Строка 1: частота пика (когда слушаем) или базовая частота + S-метр IARU R1
         uint32_t shown_f = listening ? listen_freq : gRadio.freq_10hz;
         char mid[24];
         if (digit_cnt > 0) {
@@ -622,10 +630,23 @@ void US8ITA_RunSpectrum(void)
         draw_line_small(mid, 1, false);
 
         draw_s_meter_bar(active_rssi);
+
+        // Столбики спектра (32 бина по 3 px + 1 px зазор)
+        for (uint8_t i = 0; i < SPEC_BINS; i++) {
+            uint8_t h  = s_spec_h[i];
+            uint8_t x0 = (uint8_t)(i * 4u);
+            for (uint8_t y = (uint8_t)(SPEC_BOT_Y - h); y < SPEC_BOT_Y; y++) {
+                set_pixel(x0, y);
+                set_pixel((uint8_t)(x0 + 1u), y);
+                set_pixel((uint8_t)(x0 + 2u), y);
+            }
+        }
+
+        // Линейка шумодава рисуется поверх графика в той же шкале дБм
         draw_sql_line();
 
-        // Маркер над столбцом пойманного пика
-        uint8_t px = (uint8_t)(peak_idx * 2u);
+        // Треугольный маркер над пойманным пиком
+        uint8_t px = (uint8_t)(peak_idx * 4u + 1u);
         set_pixel(px, 21);
         if (px > 0u) {
             set_pixel((uint8_t)(px - 1u), 20);
@@ -634,13 +655,6 @@ void US8ITA_RunSpectrum(void)
             set_pixel((uint8_t)(px + 1u), 20);
         }
 
-        for (uint8_t i = 0; i < 64; i++) {
-            uint8_t h = s_spec_bars[i];
-            uint8_t x = (uint8_t)(i * 2u);
-            for (uint8_t y = (uint8_t)(62u - h); y < 62u; y++) {
-                set_pixel(x, y);
-            }
-        }
         ST7565_BlitFullScreen();
 
         if (is_ptt_pressed() || us8ita_vox_should_trigger(gRadio.vox_level, &s_vox_hold)) {
@@ -673,6 +687,8 @@ void US8ITA_RunSpectrum(void)
             digit_cnt  = 0;
             SYSTEM_DelayMs(160);
         } else if (k == KEY_STAR) {
+            listening = false;
+            set_rx_audio(false);
             if (digit_cnt > 0) {
                 digits_khz = 0;
                 digit_cnt  = 0;
@@ -680,7 +696,6 @@ void US8ITA_RunSpectrum(void)
                 gRadio.span_idx    = (uint8_t)((gRadio.span_idx + 1u) % 5u);
                 gRadio.spec_mode   = SPEC_MODE_CENTER;
                 gRadio.show_preset = 0;
-                listening          = false;
             }
             SYSTEM_DelayMs(150);
         } else if (k == KEY_EXIT) {
@@ -731,6 +746,6 @@ void US8ITA_RunSpectrum(void)
             set_rx_audio(false);
             US8ITA_RunSimpleMenu();
         }
-        SYSTEM_DelayMs(listening ? 50 : 15);
+        SYSTEM_DelayMs(listening ? 30 : 10);
     }
 }
