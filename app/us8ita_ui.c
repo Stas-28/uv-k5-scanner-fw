@@ -111,7 +111,7 @@ static void set_pixel(uint8_t x, uint8_t y)
 static void draw_s_meter_bar(uint16_t rssi)
 {
     int16_t dbm = rssi_to_dbm(rssi);
-    int16_t px  = ((dbm + 141) * 124) / 108; // -141 dBm (S1) -> 0 px, -33 dBm (S9+60) -> 124 px
+    int16_t px  = ((dbm + 141) * 124) / 108;
     if (px < 0) {
         px = 0;
     }
@@ -122,7 +122,6 @@ static void draw_s_meter_bar(uint16_t rssi)
         set_pixel(x, 16);
         set_pixel(x, 17);
     }
-    // Риски S1..S9 (от -141 до -93 dBm)
     for (uint8_t s = 1; s <= 9; s++) {
         int16_t s_dbm = -141 + (int16_t)(s - 1u) * 6;
         uint8_t tx = (uint8_t)(2 + ((s_dbm + 141) * 124) / 108);
@@ -268,13 +267,13 @@ static void run_tx_session(void)
     us8ita_resolve_tx_mod(gRadio.mod, gRadio.tx_policy, &use_dsb);
     BK4819_SetFrequency(txf);
     us8ita_apply_bw(use_dsb, gRadio.fm_bw_idx, 1200u);
+    BK4819_PrepareTransmit();
     BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, true);
     if (use_dsb) {
         bk4819_enter_dsb_tx(120u, txf);
     } else {
         BK4819_SetupPowerAmplifier(120u, txf);
     }
-    BK4819_Transmit();
     draw_tx_overlay(use_dsb != 0);
 
     while (KEYBOARD_Poll() == KEY_PTT || us8ita_vox_should_trigger(gRadio.vox_level, &s_vox_hold)) {
@@ -289,7 +288,7 @@ static void run_tx_session(void)
     }
     BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, false);
     BK4819_SetupPowerAmplifier(0, 0);
-    BK4819_Receive();
+    BK4819_RX_TurnOn();
 }
 
 void US8ITA_RunSpectrum(void)
