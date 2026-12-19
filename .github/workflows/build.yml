@@ -1,4 +1,4 @@
-name: Build UV-K5 Firmware (V1 and V3)
+name: Build Clean Custom UV-K5 Firmware (V1)
 
 on:
   workflow_dispatch:
@@ -6,36 +6,23 @@ on:
     branches: [ main ]
 
 jobs:
-  build:
+  build-v1:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: v1
-            repo_path: armel/uv-k5-firmware-custom.git
-            out_name: uv_k5_scanner_v1.bin
-          - target: v3
-            repo_path: armel/uv-k1-k5v3-firmware-custom.git
-            out_name: uv_k5_scanner_v3.bin
-
     steps:
-      - name: Загрузить наши файлы прошивки
+      - name: Загрузить наши файлы
         uses: actions/checkout@v4
 
-      - name: Установить компилятор ARM GCC и CMake
+      - name: Установить компилятор ARM GCC
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-none-eabi cmake ninja-build python3 git
+          sudo apt-get install -y gcc-arm-none-eabi python3 git
 
-      - name: Скачать базовые исходники
-        env:
-          REPO_PATH: ${{ matrix.repo_path }}
+      - name: Скачать минимальный аппаратный скелет UV-K5 V1
         run: |
           URL="https://github.com"
-          git clone --depth 1 "${URL}/${REPO_PATH}" src
+          git clone --depth 1 "${URL}/DualTachyon/uv-k5-firmware.git" src
 
-      - name: Подключить модуль и все вызовы US8ITA
+      - name: Подключить модуль US8ITA и простое меню
         run: |
           python3 - << 'PY'
           from pathlib import Path
@@ -53,159 +40,54 @@ jobs:
               "BK4819_SetFilterBandwidth((BK4819_FilterBandwidth_t)p->rx_bw_enum);",
               "BK4819_SetFilterBandwidth((BK4819_FilterBandwidth_t)p->rx_bw_enum, false);",
           )
-          pack += """
-          #ifndef US8ITA_RUNTIME_HOOKS_DEFINED
-          #define US8ITA_RUNTIME_HOOKS_DEFINED
-          static __attribute__((unused)) volatile uint8_t  gUs8itaDsbActive  = 0;
-          static __attribute__((unused)) volatile uint32_t gUs8itaTxFreq10hz = 0;
-          static __attribute__((unused)) uint16_t          gUs8itaVoxHold    = 0;
-          #endif
-          """
-
-          for folder in ("src", "src/app", "src/App", "src/ui", "src/App/ui"):
-              d = Path(folder)
+          for d in (Path("src"), Path("src/app"), Path("src/ui")):
               d.mkdir(parents=True, exist_ok=True)
               (d / "us8ita_pack.h").write_text(pack, encoding="utf-8")
 
-          def find_file(rel_lower):
-              for p in Path("src").rglob("*"):
-                  if p.is_file() and p.as_posix().lower().endswith("/" + rel_lower):
-                      return p
-              return None
+          if Path("app/us8ita_ui.c").exists():
+              ui_src = Path("app/us8ita_ui.c").read_text(encoding="utf-8", errors="ignore")
+              Path("src/app/us8ita_ui.c").write_text(ui_src, encoding="utf-8")
+              mk = Path("src/Makefile")
+              mk_txt = mk.read_text(encoding="utf-8", errors="ignore")
+              if "app/us8ita_ui.o" not in mk_txt:
+                  mk_txt = mk_txt.replace("app/app.o", "app/app.o\nOBJS += app/us8ita_ui.o", 1)
+                  mk.write_text(mk_txt, encoding="utf-8")
 
-          def inject_include(path, extra_line=""):
-              if not path:
-                  return False
-              txt = path.read_text(encoding="utf-8", errors="ignore")
-              inc = '#include "us8ita_pack.h"'
-              if inc in txt:
-                  return True
-              lines = txt.splitlines(keepends=True)
-              insert_at = 0
-              depth = 0
-              for i, line in enumerate(lines):
-                  s = line.lstrip()
-                  if s.startswith(("#if ", "#ifdef ", "#ifndef ")):
-                      depth += 1
-                  elif s.startswith("#endif") and depth > 0:
-                      depth -= 1
-                  elif depth == 0 and s.startswith("#include"):
-                      insert_at = i + 1
-              block = inc + "\n" + (extra_line + "\n" if extra_line else "")
-              lines.insert(insert_at, block)
-              path.write_text("".join(lines), encoding="utf-8")
-              return True
+          # Снимаем программную блокировку F Lock в radio.c
+          radio = Path("src/radio.c")
+          if radio.exists():
+              rtxt = radio.read_text(encoding="utf-8", errors="ignore")
+              rtxt = re.sub(
+                  r"(gEeprom\.F_LOCK\s*!=\s*F_LOCK_NONE)",
+                  "0",
+                  rtxt,
+              )
+              radio.write_text(rtxt, encoding="utf-8")
 
-          def inject_at_func_start(txt, func_name, snippet):
-              pat = re.compile(rf"(\b{func_name}\s*\([^;{{}}]*\)\s*\{{)")
-              return pat.subn(lambda m: m.group(1) + "\n" + snippet + "\n", txt, count=1)
-
-          welcome = find_file("ui/welcome.c")
-          if inject_include(welcome):
-              txt = welcome.read_text(encoding="utf-8", errors="ignore")
-              new_txt, n = re.subn(
+          # Строка версии US8ITA v1.0 на экране включения
+          welcome = Path("src/ui/welcome.c")
+          if welcome.exists():
+              wtxt = welcome.read_text(encoding="utf-8", errors="ignore")
+              wtxt = re.sub(
                   r"(ST7565_BlitFullScreen\s*\(\s*\)\s*;)",
-                  r'    UI_PrintStringSmallBold("US8ITA v1.0", 0, 127, 4);\n    \1',
-                  txt,
-                  count=1,
+                  r'    memset(gFrameBuffer[4], 0, 128);\n    UI_PrintStringSmallBold("US8ITA v1.0", 0, 127, 4);\n    \1',
+                  wtxt,
               )
-              welcome.write_text(new_txt, encoding="utf-8")
-              print(f"welcome.c patched: {n}")
-
-          main_c = find_file("ui/main.c")
-          if inject_include(main_c, "static void US8ITA_DrawTxBanner(uint8_t is_dsb);"):
-              txt = main_c.read_text(encoding="utf-8", errors="ignore")
-              if "static void US8ITA_DrawTxBanner(uint8_t is_dsb)\n{" not in txt:
-                  helper = (
-                      "\nstatic void US8ITA_DrawTxBanner(uint8_t is_dsb)\n"
-                      "{\n"
-                      "    for (uint8_t y = 0; y < 16; y++) {\n"
-                      "        for (uint8_t x = 0; x < 32; x++) {\n"
-                      "            if (US8ITA_TX_EMBLEM_32x16[y * 4 + (x >> 3)] & (0x80u >> (x & 7))) {\n"
-                      "                gFrameBuffer[y >> 3][48 + x] |= (uint8_t)(1u << (y & 7));\n"
-                      "            }\n"
-                      "        }\n"
-                      "    }\n"
-                      '    UI_PrintStringSmallBold(is_dsb ? "TX DSB 6K" : "TX FM", 0, 127, 2);\n'
-                      "}\n"
-                  )
-                  txt += helper
-              txt, n_draw = inject_at_func_start(
-                  txt,
-                  "UI_DisplayMain",
-                  "    if (gCurrentFunction == FUNCTION_TRANSMIT) { US8ITA_DrawTxBanner(gUs8itaDsbActive); }",
-              )
-              main_c.write_text(txt, encoding="utf-8")
-              print(f"main.c TX banner hooked: {n_draw}")
-
-          radio_c = find_file("radio.c")
-          if inject_include(radio_c):
-              txt = radio_c.read_text(encoding="utf-8", errors="ignore")
-              tx_hook = (
-                  "    {\n"
-                  "        uint8_t _mod = (uint8_t)gEeprom.VfoInfo[gEeprom.TX_VFO].Modulation;\n"
-                  "        uint32_t _f  = gEeprom.VfoInfo[gEeprom.TX_VFO].pTX->Frequency;\n"
-                  "        uint8_t _dsb = 0;\n"
-                  "        us8ita_resolve_tx_mod(_mod, US8ITA_DEFAULT_TX_POLICY, &_dsb);\n"
-                  "        gUs8itaDsbActive  = _dsb;\n"
-                  "        gUs8itaTxFreq10hz = _f;\n"
-                  "        if (_dsb) { bk4819_enter_dsb_tx(120u, _f); }\n"
-                  "    }"
-              )
-              txt, n_tx = inject_at_func_start(txt, "RADIO_SetTxParameters", tx_hook)
-              rx_hook = (
-                  "    if (gUs8itaDsbActive) {\n"
-                  "        bk4819_restore_normal_tx(gUs8itaTxFreq10hz);\n"
-                  "        gUs8itaDsbActive = 0;\n"
-                  "    }"
-              )
-              txt, n_rx = inject_at_func_start(txt, "RADIO_SetupRegisters", rx_hook)
-              radio_c.write_text(txt, encoding="utf-8")
-              print(f"radio.c hooked: tx={n_tx}, rx={n_rx}")
-
-          app_c = find_file("app/app.c")
-          if inject_include(app_c):
-              txt = app_c.read_text(encoding="utf-8", errors="ignore")
-              slice_hook = (
-                  "    if (gCurrentFunction == FUNCTION_TRANSMIT && gUs8itaDsbActive) {\n"
-                  "        bk4819_dsb_envelope_step(gUs8itaTxFreq10hz);\n"
-                  "    } else if (gCurrentFunction != FUNCTION_TRANSMIT) {\n"
-                  "        (void)us8ita_vox_should_trigger(gEeprom.VOX_SWITCH ? gEeprom.VOX_LEVEL : 0, (uint16_t *)&gUs8itaVoxHold);\n"
-                  "    }"
-              )
-              txt, n_app = inject_at_func_start(txt, "APP_TimeSlice10ms", slice_hook)
-              app_c.write_text(txt, encoding="utf-8")
-              print(f"app.c hooked: {n_app}")
+              welcome.write_text(wtxt, encoding="utf-8")
           PY
 
-      - name: Собрать бинарный файл
+      - name: Собрать uv_k5_scanner_v1.bin
         run: |
           cd src
-          if [ -f Makefile ]; then
-            make -j"$(nproc)" \
-              ENABLE_SPECTRUM=1 \
-              ENABLE_WIDE_RX=1 \
-              ENABLE_TX_WHEN_AM=1 \
-              ENABLE_SCAN_RANGES=1 \
-              ENABLE_ALARM=0 \
-              ENABLE_DTMF_CALLING=0 \
-              ENABLE_AIRCOPY=0
-          else
-            chmod +x compile-firmware.sh
-            ./compile-firmware.sh Custom \
-              -DENABLE_SPECTRUM=ON \
-              -DENABLE_WIDE_RX=ON \
-              -DENABLE_SCAN_RANGES=ON \
-              -DENABLE_VOX=ON \
-              -DENABLE_ALARM=OFF \
-              -DENABLE_DTMF_CALLING=OFF \
-              -DENABLE_AIRCOPY=OFF
+          make -j"$(nproc)" ENABLE_TX_WHEN_AM=1 ENABLE_ALARM=0 ENABLE_AIRCOPY=0
+          BIN_FOUND="$(find . -maxdepth 2 -name '*.packed.bin' | head -n 1)"
+          if [ -z "$BIN_FOUND" ]; then
+            BIN_FOUND="firmware.bin"
           fi
-          BIN_FOUND="$(find . -maxdepth 4 \( -name '*.packed.bin' -o -name 'f4hwn*.bin' -o -name 'firmware.bin' \) | head -n 1)"
-          cp "$BIN_FOUND" "../${{ matrix.out_name }}"
+          cp "$BIN_FOUND" ../uv_k5_scanner_v1.bin
 
       - name: Выгрузить готовый .bin в артефакты
         uses: actions/upload-artifact@v4
         with:
-          name: firmware-${{ matrix.target }}
-          path: ${{ matrix.out_name }}
+          name: firmware-v1-clean
+          path: uv_k5_scanner_v1.bin
