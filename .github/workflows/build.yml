@@ -23,37 +23,47 @@ jobs:
       - name: Загрузить наши файлы прошивки
         uses: actions/checkout@v4
 
-      - name: Установить компилятор ARM GCC
+      - name: Установить компилятор ARM GCC и CMake
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-none-eabi python3 git patch
+          sudo apt-get install -y gcc-arm-none-eabi cmake ninja-build python3 git patch
 
       - name: Скачать базовые исходники (${{ matrix.target }})
         run: |
-          git clone --depth 1 "https://github.com/${{ matrix.repo_path }}" src
+          git clone --depth 1 "https://github.com{{ matrix.repo_path }}" src
 
       - name: Подключить модуль и патч
         run: |
-          mkdir -p src/app
+          mkdir -p src/app src/App
           cp app/us8ita_pack.h src/app/us8ita_pack.h
+          cp app/us8ita_pack.h src/App/us8ita_pack.h
           cd src
           patch -p1 --fuzz=3 --batch --forward < ../us8ita_v1_v3.patch || true
 
       - name: Собрать бинарный файл
         run: |
           cd src
-          make -j"$(nproc)" \
-            ENABLE_SPECTRUM=1 \
-            ENABLE_WIDE_RX=1 \
-            ENABLE_TX_WHEN_AM=1 \
-            ENABLE_SCAN_RANGES=1 \
-            ENABLE_ALARM=0 \
-            ENABLE_DTMF_CALLING=0 \
-            ENABLE_AIRCOPY=0
-          BIN_FOUND="$(find . -maxdepth 2 -name '*.packed.bin' | head -n 1)"
-          if [ -z "$BIN_FOUND" ]; then
-            BIN_FOUND="$(find . -maxdepth 2 -name 'firmware.bin' | head -n 1)"
+          if [ -f Makefile ]; then
+            make -j"$(nproc)" \
+              ENABLE_SPECTRUM=1 \
+              ENABLE_WIDE_RX=1 \
+              ENABLE_TX_WHEN_AM=1 \
+              ENABLE_SCAN_RANGES=1 \
+              ENABLE_ALARM=0 \
+              ENABLE_DTMF_CALLING=0 \
+              ENABLE_AIRCOPY=0
+          else
+            chmod +x compile-firmware.sh
+            ./compile-firmware.sh Custom \
+              -DENABLE_SPECTRUM=ON \
+              -DENABLE_WIDE_RX=ON \
+              -DENABLE_SCAN_RANGES=ON \
+              -DENABLE_VOX=ON \
+              -DENABLE_ALARM=OFF \
+              -DENABLE_DTMF_CALLING=OFF \
+              -DENABLE_AIRCOPY=OFF
           fi
+          BIN_FOUND="$(find . -maxdepth 4 \( -name '*.packed.bin' -o -name 'f4hwn*.bin' -o -name 'firmware.bin' \) | head -n 1)"
           cp "$BIN_FOUND" "../${{ matrix.out_name }}"
 
       - name: Выгрузить готовый .bin в артефакты
