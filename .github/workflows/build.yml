@@ -26,7 +26,7 @@ jobs:
       - name: Установить компилятор ARM GCC и CMake
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-arm-none-eabi cmake ninja-build python3 git patch
+          sudo apt-get install -y gcc-arm-none-eabi cmake ninja-build python3 git
 
       - name: Скачать базовые исходники
         env:
@@ -35,13 +35,57 @@ jobs:
           URL="https://github.com"
           git clone --depth 1 "${URL}/${REPO_PATH}" src
 
-      - name: Подключить модуль и патч
+      - name: Подключить модуль US8ITA
         run: |
           mkdir -p src/app src/App
           cp app/us8ita_pack.h src/app/us8ita_pack.h
           cp app/us8ita_pack.h src/App/us8ita_pack.h
-          cd src
-          patch -p1 --fuzz=3 --batch --forward < ../us8ita_v1_v3.patch || true
+          python3 - << 'PY'
+          from pathlib import Path
+          import re
+
+          def find_file(rel_lower):
+              for p in Path("src").rglob("*"):
+                  if p.is_file() and p.as_posix().lower().endswith("/" + rel_lower):
+                      return p
+              return None
+
+          def inject_include(path):
+              if not path:
+                  return False
+              txt = path.read_text(encoding="utf-8", errors="ignore")
+              inc = '#include "app/us8ita_pack.h"\n'
+              if inc not in txt:
+                  txt = inc + txt
+                  path.write_text(txt, encoding="utf-8")
+              return True
+
+          welcome = find_file("ui/welcome.c")
+          if inject_include(welcome):
+              txt = welcome.read_text(encoding="utf-8", errors="ignore")
+              new_txt, n = re.subn(
+                  r"(ST7565_BlitFullScreen\s*\(\s*\)\s*;)",
+                  r'    UI_PrintStringSmallBold(FW_VERSION_STR, 0, 127, 4);\n    \1',
+                  txt,
+                  count=1,
+              )
+              welcome.write_text(new_txt, encoding="utf-8")
+              print(f"welcome.c patched: {n}")
+
+          main_c = find_file("ui/main.c")
+          if inject_include(main_c):
+              txt = main_c.read_text(encoding="utf-8", errors="ignore")
+              if "US8ITA_TX_EMBLEM_32x16" not in txt:
+                  helper = (
+                      "\nstatic __attribute__((unused)) void US8ITA_DrawTxBanner(uint8_t is_dsb)\n"
+                      "{\n"
+                      "    ST7565_DrawBitmap(48, 0, 32, 16, US8ITA_TX_EMBLEM_32x16);\n"
+                      '    UI_PrintStringSmallBold(is_dsb ? "TX DSB 6K" : "TX FM", 0, 127, 2);\n'
+                      "}\n"
+                  )
+                  main_c.write_text(txt + helper, encoding="utf-8")
+                  print("main.c helper added")
+          PY
 
       - name: Собрать бинарный файл
         run: |
