@@ -283,16 +283,16 @@ static bool is_peak_above_sql(uint16_t rssi, bool already_open)
 }
 
 // Автошумодав по шуму (REG_65) и глитчам (REG_63) демодулятора BK4819
-static bool is_auto_squelch_open(uint16_t rssi)
+static bool is_auto_squelch_open(uint16_t rssi, bool check_demod)
 {
     if (!is_peak_above_sql(rssi, true)) {
         return false;
     }
-    if (gRadio.mod == MOD_FM) {
+    if (check_demod && gRadio.mod == MOD_FM) {
         uint8_t noise  = (uint8_t)(BK4819_ReadRegister((BK4819_REGISTER_t)0x65) & 0x7Fu);
         uint8_t glitch = (uint8_t)(BK4819_ReadRegister((BK4819_REGISTER_t)0x63) & 0xFFu);
-        uint8_t max_noise  = (uint8_t)((gRadio.sql_level >= 9u) ? 18u : (54u - gRadio.sql_level * 4u));
-        uint8_t max_glitch = (uint8_t)((gRadio.sql_level >= 9u) ? 10u : (46u - gRadio.sql_level * 4u));
+        uint8_t max_noise  = (uint8_t)(72u - gRadio.sql_level * 4u);
+        uint8_t max_glitch = (uint8_t)(70u - gRadio.sql_level * 4u);
         if (noise > max_noise || glitch > max_glitch) {
             return false;
         }
@@ -699,7 +699,7 @@ void US8ITA_RunSpectrum(void)
         if (listening) {
             active_rssi = GetRssi();
             rssiHistory[peak_idx] = active_rssi;
-            if (is_auto_squelch_open(active_rssi)) {
+            if (is_auto_squelch_open(active_rssi, hold_ticks <= 4u)) {
                 hold_ticks = 4;
             } else if (hold_ticks > 0) {
                 hold_ticks--;
@@ -755,10 +755,10 @@ void US8ITA_RunSpectrum(void)
                 SetF(listen_freq);
                 active_rssi           = GetRssi();
                 rssiHistory[peak_idx] = active_rssi;
-                s_lock_thr            = (uint16_t)(((uint32_t)thr + (uint32_t)active_rssi) / 2u);
-                if (is_auto_squelch_open(active_rssi)) {
+                if (active_rssi >= thr) {
+                    s_lock_thr = (uint16_t)(((uint32_t)thr + (uint32_t)active_rssi) / 2u);
                     listening  = true;
-                    hold_ticks = 4;
+                    hold_ticks = 8;
                     toggle_rx(true);
                 } else {
                     rssiHistory[peak_idx] = rssiMin;
