@@ -2,13 +2,16 @@
 #include <stdbool.h>
 #include <string.h>
 #include "external/printf/printf.h"
+#include "app/app.h"
 #include "bsp/dp32g030/gpio.h"
-#include "driver/bk1080.h"
 #include "driver/bk4819.h"
 #include "driver/gpio.h"
 #include "driver/keyboard.h"
 #include "driver/st7565.h"
 #include "driver/system.h"
+#include "functions.h"
+#include "radio.h"
+#include "settings.h"
 #include "ui/helper.h"
 #include "us8ita_pack.h"
 
@@ -27,17 +30,14 @@ typedef struct {
     uint8_t  spec_mode;    // SPEC_MODE_BAND (0) или SPEC_MODE_CENTER (1)
     uint8_t  span_idx;     // 0..4 (±250 кГц .. ±5.0 МГц)
     uint8_t  menu_idx;     // 0..8
-    uint32_t freq_10hz;    // Текущая частота RX (и центр панорамы в режиме CENTER)
+    uint32_t freq_10hz;    // Текущая частота RX (и центр панорамы)
     uint32_t tx_freq_10hz; // Частота TX (равна freq_10hz или со сдвигом для SATCOM)
 } SimpleRadioState_t;
 
 static const uint16_t STEP_TABLE_10HZ[7] = { 250, 500, 625, 833, 1000, 1250, 2500 };
-
-static const uint8_t PWR_BIAS_TABLE[3] = { 42, 85, 135 };
 static const char *const PWR_NAMES[3]  = { "LOW", "MID", "HIGH" };
 static const char PWR_CHAR[3]          = { 'L', 'M', 'H' };
-
-static const char *const MOD_NAMES[3] = { "FM", "AM", "USB" };
+static const char *const MOD_NAMES[3]  = { "FM", "AM", "USB" };
 
 static const char *const SIMPLE_MENU_NAMES[9] = {
     "1 BAND",
@@ -72,9 +72,7 @@ SimpleRadioState_t gRadio = {
 
 static uint16_t s_vox_hold = 0;
 static uint8_t  s_spec_bars[64];
-static uint16_t s_fm_bc_100khz = 1000; // 100.0 МГц по умолчанию для вещательного FM-радио
 
-// Компактный вывод одной строки (ширина символа 6 px, максимум 20 символов без переноса)
 static void draw_line_small(const char *text, uint8_t line, bool centered)
 {
     char clipped[21];
@@ -83,21 +81,29 @@ static void draw_line_small(const char *text, uint8_t line, bool centered)
     UI_PrintString(clipped, 0, 127, line, 6, centered);
 }
 
-// Боковая кнопка PTT подключена напрямую к GPIOC_PIN_PTT (активный уровень LOW)
 static bool is_ptt_pressed(void)
 {
     return !GPIO_CheckBit(&GPIOC->DATA, GPIOC_PIN_PTT);
 }
 
-bool SimpleRadio_IsTxAllowed(uint32_t freq_10hz)
+// Синхронизация выбранных параметров с родным VFO прошивки (работают родные фильтры, АРУ и калибровки)
+static void sync_to_native_vfo(void)
 {
-    if (freq_10hz < 1800000u || freq_10hz > 130000000u) {
-        return false;
-    }
-    if (freq_10hz >= 63000000u && freq_10hz <= 84000000u) {
-        return false;
-    }
-    return true;
+    uint8_t vfo = gEeprom.TX_VFO;
+    VFO_Info_t *info = &gEeprom.VfoInfo[vfo];
+
+    info->ConfigRX.Frequency = gRadio.freq_10hz;
+    info->ConfigTX.Frequency = gRadio.tx_freq_10hz ? gRadio.tx_freq_10hz : gRadio.freq_10hz;
+    info->pRX = &info->ConfigRX;
+    info->pTX = &info->ConfigTX;
+    info->IsAM = (gRadio.mod == MOD_AM || gRadio.mod == MOD_USB);
+    info->CHANNEL_BANDWIDTH = (gRadio.fm_bw_idx == FM_BW_25K) ? BANDWIDTH_WIDE : BANDWIDTH_NARROW;
+    info->OUTPUT_POWER = gRadio.pwr_idx % 3;
+    gEeprom.SQUELCH_LEVEL = gRadio.sql_level;
+
+    gCurrentVfo = info;
+    RADIO_ConfigureSquelchAndOutputPower(info);
+    RADIO_SetupRegisters(true);
 }
 
 static int16_t rssi_to_dbm(uint16_t rssi)
@@ -105,7 +111,6 @@ static int16_t rssi_to_dbm(uint16_t rssi)
     return (int16_t)(rssi / 2u) - 160;
 }
 
-// S-метр IARU R1 для УКВ (S9 = -93 dBm, шаг 6 дБ; выше S9 шаг 10 дБ)
 static void format_s_meter(uint16_t rssi, char *out, size_t len)
 {
     int16_t dbm = rssi_to_dbm(rssi);
@@ -178,56 +183,6 @@ static void draw_tx_overlay(bool is_dsb)
     ST7565_BlitFullScreen();
 }
 
-static void apply_rx_state(void)
-{
-    uint8_t is_dsb = (gRadio.mod != MOD_FM && gRadio.tx_policy == TX_POLICY_DSB_EXP) ? 1u : 0u;
-    BK4819_SetFrequency(gRadio.freq_10hz);
-    us8ita_apply_bw(is_dsb, gRadio.fm_bw_idx, 1200u);
-    BK4819_RX_TurnOn();
-}
-
-// Режим вещательного FM-радио (BK1080) по нижней боковой кнопке SIDE 2
-static void run_broadcast_fm_radio(void)
-{
-    BK1080_Init(s_fm_bc_100khz, true);
-    GPIO_SetBit(&GPIOC->DATA, GPIOC_PIN_AUDIO_PATH);
-    SYSTEM_DelayMs(200);
-
-    while (1) {
-        char buf[24];
-        memset(gFrameBuffer, 0, sizeof(gFrameBuffer));
-        draw_line_small("FM RADIO 87.5-108", 0, true);
-        snprintf(buf, sizeof(buf), "%u.%u MHz",
-                 (unsigned)(s_fm_bc_100khz / 10u),
-                 (unsigned)(s_fm_bc_100khz % 10u));
-        draw_line_small(buf, 3, true);
-        draw_line_small("UP/DN:TUNE EXIT:BACK", 6, true);
-        ST7565_BlitFullScreen();
-
-        if (is_ptt_pressed()) {
-            break;
-        }
-        KEY_Code_t k = KEYBOARD_Poll();
-        if (k == KEY_EXIT || k == KEY_SIDE2) {
-            break;
-        } else if (k == KEY_UP) {
-            s_fm_bc_100khz = (s_fm_bc_100khz < 1080u) ? (uint16_t)(s_fm_bc_100khz + 1u) : 875u;
-            BK1080_SetFrequency(s_fm_bc_100khz);
-            SYSTEM_DelayMs(120);
-        } else if (k == KEY_DOWN) {
-            s_fm_bc_100khz = (s_fm_bc_100khz > 875u) ? (uint16_t)(s_fm_bc_100khz - 1u) : 1080u;
-            BK1080_SetFrequency(s_fm_bc_100khz);
-            SYSTEM_DelayMs(120);
-        }
-        SYSTEM_DelayMs(20);
-    }
-
-    BK1080_Init(0, false);
-    GPIO_ClearBit(&GPIOC->DATA, GPIOC_PIN_AUDIO_PATH);
-    apply_rx_state();
-    SYSTEM_DelayMs(200);
-}
-
 void SimpleMenu_Adjust(uint8_t item_idx, int8_t delta)
 {
     switch (item_idx % 9) {
@@ -245,7 +200,7 @@ void SimpleMenu_Adjust(uint8_t item_idx, int8_t delta)
     case 2: // STEP
         gRadio.step_idx = (uint8_t)((gRadio.step_idx + 7 + delta) % 7);
         break;
-    case 3: // BW: переключается только для FM; для DSB фиксировано ±3 кГц (6.0K)
+    case 3: // BW
         if (gRadio.mod == MOD_FM || gRadio.tx_policy == TX_POLICY_AUTO_FM) {
             gRadio.fm_bw_idx = (uint8_t)((gRadio.fm_bw_idx + 3 + delta) % 3);
         }
@@ -259,14 +214,14 @@ void SimpleMenu_Adjust(uint8_t item_idx, int8_t delta)
     case 6: // SCAN
         gRadio.scan_active ^= 1u;
         break;
-    case 7: // TX MODE: DSB EXP <-> AUTO FM
+    case 7: // TX MODE: DSB 6K <-> AUTO FM
         gRadio.tx_policy ^= 1u;
         break;
     case 8: // PWR: LOW / MID / HIGH
         gRadio.pwr_idx = (uint8_t)((gRadio.pwr_idx + 3 + delta) % 3);
         break;
     }
-    apply_rx_state();
+    sync_to_native_vfo();
 }
 
 static void format_menu_value(uint8_t idx, char *buf, size_t len)
@@ -344,26 +299,22 @@ void US8ITA_RunSimpleMenu(void)
     }
 }
 
-static void run_tx_session(void)
+// Передача выполняется штатной цепочкой родной прошивки (калибровки, PA, фильтры) + DSB огибающая при AM/USB
+static void run_native_tx(void)
 {
     uint32_t txf = gRadio.tx_freq_10hz ? gRadio.tx_freq_10hz : gRadio.freq_10hz;
-    if (!SimpleRadio_IsTxAllowed(txf)) {
+    if (txf < 1800000u || txf > 130000000u || (txf >= 63000000u && txf <= 84000000u)) {
         return;
     }
 
-    GPIO_ClearBit(&GPIOC->DATA, GPIOC_PIN_AUDIO_PATH);
-
-    uint8_t bias    = PWR_BIAS_TABLE[gRadio.pwr_idx % 3];
     uint8_t use_dsb = 0;
     us8ita_resolve_tx_mod(gRadio.mod, gRadio.tx_policy, &use_dsb);
-    BK4819_SetFrequency(txf);
-    us8ita_apply_bw(use_dsb, gRadio.fm_bw_idx, 1200u);
-    BK4819_PrepareTransmit();
-    BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, true);
+
+    sync_to_native_vfo();
+    FUNCTION_Select(FUNCTION_TRANSMIT);
+    RADIO_SetTxParameters();
     if (use_dsb) {
-        bk4819_enter_dsb_tx(bias, txf);
-    } else {
-        BK4819_SetupPowerAmplifier(bias, txf);
+        bk4819_enter_dsb_tx(gCurrentVfo->TXP_CalculatedSetting, txf);
     }
     draw_tx_overlay(use_dsb != 0);
 
@@ -377,18 +328,27 @@ static void run_tx_session(void)
     if (use_dsb) {
         bk4819_restore_normal_tx(txf);
     }
-    BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, false);
-    BK4819_SetupPowerAmplifier(0, 0);
-    apply_rx_state();
+    FUNCTION_Select(FUNCTION_FOREGROUND);
+    sync_to_native_vfo();
 }
 
 void US8ITA_RunSpectrum(void)
 {
+    // Берём текущую частоту родного VFO при входе в панораму
+    if (gCurrentVfo && gCurrentVfo->pRX && gCurrentVfo->pRX->Frequency >= 1800000u) {
+        gRadio.freq_10hz    = gCurrentVfo->pRX->Frequency;
+        gRadio.tx_freq_10hz = (gCurrentVfo->pTX && gCurrentVfo->pTX->Frequency >= 1800000u)
+                                ? gCurrentVfo->pTX->Frequency
+                                : gRadio.freq_10hz;
+        gRadio.pwr_idx      = gCurrentVfo->OUTPUT_POWER % 3;
+        gRadio.sql_level    = gEeprom.SQUELCH_LEVEL % 10;
+    }
+
     uint32_t digits_khz = 0;
     uint8_t  digit_cnt  = 0;
     uint8_t  frame_cnt  = 0;
-    apply_rx_state();
-    SYSTEM_DelayMs(150);
+    sync_to_native_vfo();
+    SYSTEM_DelayMs(180);
 
     while (1) {
         uint32_t f_start = 0;
@@ -430,27 +390,22 @@ void US8ITA_RunSpectrum(void)
 
         uint16_t center_rssi = BK4819_GetRSSI();
 
-        uint16_t sql_thr = (gRadio.sql_level == 0) ? 0u : (uint16_t)(55u + gRadio.sql_level * 14u);
-        if (center_rssi >= sql_thr) {
-            GPIO_SetBit(&GPIOC->DATA, GPIOC_PIN_AUDIO_PATH);
-        } else {
-            GPIO_ClearBit(&GPIOC->DATA, GPIOC_PIN_AUDIO_PATH);
-        }
-
-        if (gRadio.scan_active && center_rssi < sql_thr) {
-            gRadio.freq_10hz += STEP_TABLE_10HZ[gRadio.step_idx % 7];
-            if (gRadio.freq_10hz > f_end) {
-                gRadio.freq_10hz = f_start;
+        if (gRadio.scan_active) {
+            uint16_t sql_thr = (gRadio.sql_level == 0) ? 0u : (uint16_t)(55u + gRadio.sql_level * 14u);
+            if (center_rssi < sql_thr) {
+                gRadio.freq_10hz += STEP_TABLE_10HZ[gRadio.step_idx % 7];
+                if (gRadio.freq_10hz > f_end) {
+                    gRadio.freq_10hz = f_start;
+                }
+                gRadio.tx_freq_10hz = gRadio.freq_10hz;
+                gRadio.show_preset  = 0;
+                sync_to_native_vfo();
             }
-            gRadio.tx_freq_10hz = gRadio.freq_10hz;
-            gRadio.show_preset  = 0;
-            BK4819_SetFrequency(gRadio.freq_10hz);
         }
 
         uint8_t is_dsb = (gRadio.mod != MOD_FM && gRadio.tx_policy == TX_POLICY_DSB_EXP) ? 1u : 0u;
         memset(gFrameBuffer, 0, sizeof(gFrameBuffer));
 
-        // Строка 0: имя сохранённого канала (EXIT) или диапазон + модуляция + полоса + мощность
         char top[24];
         const char *tag;
         if (gRadio.show_preset) {
@@ -467,7 +422,6 @@ void US8ITA_RunSpectrum(void)
                  PWR_CHAR[gRadio.pwr_idx % 3]);
         draw_line_small(top, 0, false);
 
-        // Строка 1 (с отступом в 2 страницы от строки 0): частота + S-метр IARU R1
         char mid[24];
         if (digit_cnt > 0) {
             snprintf(mid, sizeof(mid), "IN:%lu kHz M=OK", (unsigned long)digits_khz);
@@ -496,7 +450,7 @@ void US8ITA_RunSpectrum(void)
         ST7565_BlitFullScreen();
 
         if (is_ptt_pressed() || us8ita_vox_should_trigger(gRadio.vox_level, &s_vox_hold)) {
-            run_tx_session();
+            run_native_tx();
             continue;
         }
 
@@ -515,7 +469,7 @@ void US8ITA_RunSpectrum(void)
                 gRadio.spec_mode    = SPEC_MODE_CENTER;
                 gRadio.show_preset  = 0;
                 gRadio.scan_active  = 0;
-                BK4819_SetFrequency(gRadio.freq_10hz);
+                sync_to_native_vfo();
             }
             digits_khz = 0;
             digit_cnt  = 0;
@@ -531,15 +485,10 @@ void US8ITA_RunSpectrum(void)
             }
             SYSTEM_DelayMs(150);
         } else if (k == KEY_EXIT) {
-            gRadio.preset_idx   = (uint8_t)((gRadio.preset_idx + 1u) % US8ITA_PRESET_COUNT);
-            gRadio.freq_10hz    = US8ITA_PRESETS[gRadio.preset_idx].rx_10hz;
-            gRadio.tx_freq_10hz = US8ITA_PRESETS[gRadio.preset_idx].tx_10hz;
-            gRadio.mod          = US8ITA_PRESETS[gRadio.preset_idx].mod;
-            gRadio.spec_mode    = SPEC_MODE_CENTER;
-            gRadio.show_preset  = 1;
-            gRadio.scan_active  = 0;
-            BK4819_SetFrequency(gRadio.freq_10hz);
-            SYSTEM_DelayMs(160);
+            // Возврат на родной главный экран (при долгом удержании или переборе — 25 каналов по #/F)
+            sync_to_native_vfo();
+            SYSTEM_DelayMs(180);
+            return;
         } else if (k == KEY_UP) {
             uint32_t st = STEP_TABLE_10HZ[gRadio.step_idx % 7];
             if (gRadio.freq_10hz + st <= 130000000u) {
@@ -548,7 +497,7 @@ void US8ITA_RunSpectrum(void)
             gRadio.tx_freq_10hz = gRadio.freq_10hz;
             gRadio.spec_mode    = SPEC_MODE_CENTER;
             gRadio.show_preset  = 0;
-            BK4819_SetFrequency(gRadio.freq_10hz);
+            sync_to_native_vfo();
             SYSTEM_DelayMs(100);
         } else if (k == KEY_DOWN) {
             uint32_t st = STEP_TABLE_10HZ[gRadio.step_idx % 7];
@@ -558,13 +507,22 @@ void US8ITA_RunSpectrum(void)
             gRadio.tx_freq_10hz = gRadio.freq_10hz;
             gRadio.spec_mode    = SPEC_MODE_CENTER;
             gRadio.show_preset  = 0;
-            BK4819_SetFrequency(gRadio.freq_10hz);
+            sync_to_native_vfo();
             SYSTEM_DelayMs(100);
         } else if (k == KEY_SIDE1) {
             GPIO_FlipBit(&GPIOC->DATA, GPIOC_PIN_FLASHLIGHT);
             SYSTEM_DelayMs(180);
         } else if (k == KEY_SIDE2) {
-            run_broadcast_fm_radio();
+            // Перебор 25 базовых каналов (SATCOM, вызывные, МКС, авиа, морской, LPD/PMR)
+            gRadio.preset_idx   = (uint8_t)((gRadio.preset_idx + 1u) % US8ITA_PRESET_COUNT);
+            gRadio.freq_10hz    = US8ITA_PRESETS[gRadio.preset_idx].rx_10hz;
+            gRadio.tx_freq_10hz = US8ITA_PRESETS[gRadio.preset_idx].tx_10hz;
+            gRadio.mod          = US8ITA_PRESETS[gRadio.preset_idx].mod;
+            gRadio.spec_mode    = SPEC_MODE_CENTER;
+            gRadio.show_preset  = 1;
+            gRadio.scan_active  = 0;
+            sync_to_native_vfo();
+            SYSTEM_DelayMs(160);
         } else if (k == KEY_F) {
             US8ITA_RunSimpleMenu();
         }
