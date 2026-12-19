@@ -80,7 +80,6 @@ static uint16_t s_vox_hold = 0;
 static uint8_t  s_spec_h[SPEC_BINS];
 static bool     s_rx_is_open = false;
 
-// Компактный однострочный шрифт 5x7 (5 колонок, 1 страница 8 px высоты)
 static const uint8_t FONT5X7[][5] = {
     {0x00,0x00,0x00,0x00,0x00}, // ' ' (32)
     {0x00,0x00,0x5F,0x00,0x00}, // '!'
@@ -185,11 +184,10 @@ static bool is_native_vhf_uhf_tx(uint32_t f)
     return (f >= 13600000u && f <= 17400000u) || (f >= 40000000u && f <= 47000000u);
 }
 
-// Ключевая функция fagci / Karina: перезапускает VCO/PLL (REG_30: 0x0000 -> 0xBFF1) на каждой частоте
+// Перестройка частоты с перезапуском VCO/PLL (REG_30: 0x0000 -> 0xBFF1)
 static void spectrum_set_f(uint32_t f)
 {
     BK4819_SetFrequency(f);
-    BK4819_PickRXFilterPathBasedOnFrequency(f);
     BK4819_WriteRegister(BK4819_REG_30, 0x0000u);
     BK4819_WriteRegister(BK4819_REG_30, 0xBFF1u);
 }
@@ -237,7 +235,6 @@ static int16_t rssi_to_dbm(uint16_t rssi)
     return (int16_t)(rssi / 2u) - 160;
 }
 
-// Сырой порог RSSI как в fagci / Karina: SQL=0 открыт всегда, SQL=1..9 от 70 до 230
 static uint16_t sql_threshold_rssi(void)
 {
     if (gRadio.sql_level == 0) {
@@ -258,7 +255,6 @@ static bool is_peak_above_sql(uint16_t rssi, bool already_open)
     return rssi >= thr;
 }
 
-// Высота столбика и линейки SQL в общей шкале сырого RSSI (40..260 -> 1..39 px)
 static uint8_t rssi_to_bar_height(uint16_t rssi)
 {
     if (rssi <= 40u) {
@@ -274,7 +270,6 @@ static uint8_t rssi_to_bar_height(uint16_t rssi)
     return (uint8_t)h;
 }
 
-// Точная доводка вокруг найденного пика с реальным перезапуском PLL (spectrum_set_f)
 static uint32_t fine_tune_peak(uint32_t approx_freq, uint32_t step)
 {
     if (step == 0u) {
@@ -382,7 +377,6 @@ static void draw_tx_overlay(uint8_t tx_mod, bool is_dsb)
     ST7565_BlitFullScreen();
 }
 
-// Прямой ввод частоты по кнопке F (в кГц: 145300 -> 145.300 МГц, 27200 -> 27.200 МГц)
 static bool run_direct_freq_input(void)
 {
     uint32_t digits_khz = 0;
@@ -657,7 +651,6 @@ void US8ITA_RunSpectrum(void)
                 toggle_rx(false);
             }
         } else {
-            // Алгоритм fagci / Karina: на каждом бине перезапускается REG_30 (0x0000 -> 0xBFF1)
             toggle_rx(false);
             uint32_t span      = f_end - f_start;
             uint16_t peak_rssi = 0;
