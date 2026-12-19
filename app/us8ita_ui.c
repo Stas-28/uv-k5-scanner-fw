@@ -1,7 +1,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
-#include <stdio.h>
+#include "external/printf/printf.h"
 #include "driver/bk4819.h"
 #include "driver/keyboard.h"
 #include "driver/st7565.h"
