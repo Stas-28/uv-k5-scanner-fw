@@ -78,6 +78,7 @@ SimpleRadioState_t gRadio = {
 
 static uint16_t s_vox_hold = 0;
 static uint8_t  s_spec_h[SPEC_BINS];
+static bool     s_rx_is_open = false;
 
 // Компактный однострочный шрифт 5x7 (5 колонок, 1 страница 8 px высоты)
 static const uint8_t FONT5X7[][5] = {
@@ -184,16 +185,22 @@ static bool is_native_vhf_uhf_tx(uint32_t f)
     return (f >= 13600000u && f <= 17400000u) || (f >= 40000000u && f <= 47000000u);
 }
 
-static void set_rx_audio(bool open)
+// Как в fagci / Karina: меняем состояние AF и GPIO ровно один раз при переходе (без треска/пиления)
+static void toggle_rx(bool on)
 {
-    if (open) {
+    if (s_rx_is_open == on) {
+        return;
+    }
+    s_rx_is_open = on;
+    if (on) {
         bool is_am = (gRadio.mod == MOD_AM || gRadio.mod == MOD_USB);
+        BK4819_RX_TurnOn();
         BK4819_SetAF(is_am ? BK4819_AF_AM : BK4819_AF_OPEN);
         GPIO_SetBit(&GPIOC->DATA, GPIOC_PIN_AUDIO_PATH);
         BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, true);
     } else {
-        BK4819_SetAF(BK4819_AF_MUTE);
         GPIO_ClearBit(&GPIOC->DATA, GPIOC_PIN_AUDIO_PATH);
+        BK4819_SetAF(BK4819_AF_MUTE);
         BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, false);
     }
 }
@@ -231,12 +238,41 @@ static int16_t sql_threshold_dbm(void)
     return -128 + (int16_t)gRadio.sql_level * 6;
 }
 
-static bool is_squelch_open_for_rssi(uint16_t rssi)
+// Захват по порогу SQL, удержание с гистерезисом 4 дБ (как в fagci / Karina)
+static bool is_peak_above_sql(uint16_t rssi, bool already_open)
 {
     if (gRadio.sql_level == 0) {
         return true;
     }
-    return rssi_to_dbm(rssi) >= sql_threshold_dbm();
+    int16_t dbm = rssi_to_dbm(rssi);
+    int16_t thr = sql_threshold_dbm() - (already_open ? 4 : 0);
+    return dbm >= thr;
+}
+
+// Доводка частоты на максимум несущей вокруг найденного бина (-2..+2 шага)
+static uint32_t fine_tune_peak(uint32_t approx_freq, uint32_t step)
+{
+    if (step == 0u) {
+        return approx_freq;
+    }
+    uint32_t base = ((approx_freq + step / 2u) / step) * step;
+    uint32_t best_f = base;
+    uint16_t best_r = 0;
+
+    for (int8_t d = -2; d <= 2; d++) {
+        int32_t cand = (int32_t)base + (int32_t)d * (int32_t)step;
+        if (cand < 1800000 || cand > 130000000) {
+            continue;
+        }
+        BK4819_SetFrequency((uint32_t)cand);
+        SYSTEM_DelayMs(2);
+        uint16_t r = BK4819_GetRSSI();
+        if (r > best_r) {
+            best_r = r;
+            best_f = (uint32_t)cand;
+        }
+    }
+    return best_f;
 }
 
 static uint8_t dbm_to_bar_height(int16_t dbm)
@@ -364,7 +400,7 @@ void SimpleMenu_Adjust(uint8_t item_idx, int8_t delta)
     case 6: // SCAN
         gRadio.scan_active ^= 1u;
         break;
-    case 7: // TX MODE: AUTO <-> DSB 6K
+    case 7: // TX MODE: SYNC MOD <-> DSB 6K
         gRadio.tx_policy ^= 1u;
         break;
     case 8: // PWR: LOW / MID / HIGH
@@ -416,6 +452,7 @@ static void format_menu_value(uint8_t idx, char *buf, size_t len)
 
 void US8ITA_RunSimpleMenu(void)
 {
+    toggle_rx(false);
     SYSTEM_DelayMs(180);
     while (1) {
         char val[16];
@@ -449,7 +486,6 @@ void US8ITA_RunSimpleMenu(void)
     }
 }
 
-// Передача повторяет активную модуляцию gRadio.mod (FM / AM / USB)
 static void run_native_tx(void)
 {
     uint32_t txf = gRadio.tx_freq_10hz ? gRadio.tx_freq_10hz : gRadio.freq_10hz;
@@ -457,7 +493,7 @@ static void run_native_tx(void)
         return;
     }
 
-    set_rx_audio(false);
+    toggle_rx(false);
 
     uint8_t use_dsb = (gRadio.mod != MOD_FM && gRadio.tx_policy == TX_POLICY_DSB_EXP) ? 1u : 0u;
     uint8_t bias    = PWR_BIAS_TABLE[gRadio.pwr_idx % 3];
@@ -516,8 +552,10 @@ void US8ITA_RunSpectrum(void)
     bool     listening   = false;
     uint32_t listen_freq = gRadio.freq_10hz;
 
+    s_rx_is_open = false;
     sync_to_native_vfo();
-    SYSTEM_DelayMs(150);
+    toggle_rx(false);
+    SYSTEM_DelayMs(120);
 
     while (1) {
         uint32_t f_start = 0;
@@ -537,18 +575,19 @@ void US8ITA_RunSpectrum(void)
         uint16_t active_rssi = 0;
 
         if (listening) {
+            // Приёмник стоит на частоте пика и не перенастраивается — звук идёт чисто без треска
             active_rssi = BK4819_GetRSSI();
-            if (is_squelch_open_for_rssi(active_rssi)) {
-                hold_ticks = 12;
-                set_rx_audio(true);
+            if (is_peak_above_sql(active_rssi, true)) {
+                hold_ticks = 20; // ~600 мс удержания после окончания фразы
             } else if (hold_ticks > 0) {
                 hold_ticks--;
             } else {
                 listening = false;
-                set_rx_audio(false);
+                toggle_rx(false);
             }
         } else {
-            set_rx_audio(false);
+            // Алгоритм fagci / Karina: тихий проход по точкам, поиск пика, точная доводка и открытие RX
+            toggle_rx(false);
             uint32_t span      = f_end - f_start;
             uint16_t peak_rssi = 0;
             uint32_t peak_freq = gRadio.freq_10hz;
@@ -557,7 +596,7 @@ void US8ITA_RunSpectrum(void)
             for (uint8_t i = 0; i < SPEC_BINS; i++) {
                 uint32_t f = f_start + ((span * i) / (SPEC_BINS - 1u));
                 BK4819_SetFrequency(f);
-                SYSTEM_DelayMs(1);
+                SYSTEM_DelayMs(2);
                 uint16_t rssi = BK4819_GetRSSI();
                 s_spec_h[i] = dbm_to_bar_height(rssi_to_dbm(rssi));
                 if (rssi > peak_rssi) {
@@ -570,22 +609,20 @@ void US8ITA_RunSpectrum(void)
             peak_idx    = best_i;
             active_rssi = peak_rssi;
 
-            if (gRadio.sql_level > 0 && is_squelch_open_for_rssi(peak_rssi)) {
+            if (is_peak_above_sql(peak_rssi, false)) {
                 uint32_t step = STEP_TABLE_10HZ[gRadio.step_idx % 7];
-                if (step > 0u) {
-                    peak_freq = ((peak_freq + step / 2u) / step) * step;
-                }
-                listen_freq         = peak_freq;
-                gRadio.tx_freq_10hz = peak_freq;
+                uint32_t tuned = (gRadio.sql_level == 0)
+                    ? gRadio.freq_10hz
+                    : fine_tune_peak(peak_freq, step);
+                listen_freq         = tuned;
+                gRadio.tx_freq_10hz = tuned;
                 BK4819_SetFrequency(listen_freq);
-                BK4819_RX_TurnOn();
-                SYSTEM_DelayMs(2);
+                SYSTEM_DelayMs(3);
                 listening  = true;
-                hold_ticks = 12;
-                set_rx_audio(true);
+                hold_ticks = 20;
+                toggle_rx(true);
             } else {
                 BK4819_SetFrequency(gRadio.freq_10hz);
-                BK4819_RX_TurnOn();
             }
         }
 
@@ -608,7 +645,7 @@ void US8ITA_RunSpectrum(void)
                  PWR_CHAR[gRadio.pwr_idx % 3]);
         draw_line_small(top, 0, false);
 
-        // Строка 1: центральная частота (или частота пика) + S-метр IARU R1
+        // Строка 1: частота пика (при приёме) или центральная частота + S-метр IARU R1
         uint32_t shown_f = listening ? listen_freq : gRadio.freq_10hz;
         char mid[24];
         char sm[14];
@@ -651,49 +688,48 @@ void US8ITA_RunSpectrum(void)
 
         KEY_Code_t k = KEYBOARD_Poll();
         if (k == KEY_1) {
-            // Поднять планку шумодава (SQL вверх)
             if (gRadio.sql_level < 9u) {
                 gRadio.sql_level++;
             }
             gEeprom.SQUELCH_LEVEL = gRadio.sql_level;
             SYSTEM_DelayMs(130);
         } else if (k == KEY_7) {
-            // Опустить планку шумодава (SQL вниз)
             if (gRadio.sql_level > 0u) {
                 gRadio.sql_level--;
             }
             gEeprom.SQUELCH_LEVEL = gRadio.sql_level;
             SYSTEM_DelayMs(130);
         } else if (k == KEY_0) {
-            // Переключение модуляции FM -> AM -> USB одновременно на приём и передачу
             gRadio.mod = (uint8_t)((gRadio.mod + 1u) % 3u);
+            bool was_open = s_rx_is_open;
+            s_rx_is_open = false;
             sync_to_native_vfo();
+            if (was_open) {
+                toggle_rx(true);
+            }
             SYSTEM_DelayMs(150);
         } else if (k == KEY_4) {
-            // Сузить полосу сканирования влево и вправо от центральной частоты
             if (gRadio.span_idx > 0u) {
                 gRadio.span_idx--;
             }
             gRadio.spec_mode   = SPEC_MODE_CENTER;
             gRadio.show_preset = 0;
             listening          = false;
+            toggle_rx(false);
             SYSTEM_DelayMs(140);
         } else if (k == KEY_6) {
-            // Расширить полосу сканирования влево и вправо от центральной частоты
             if (gRadio.span_idx < 4u) {
                 gRadio.span_idx++;
             }
             gRadio.spec_mode   = SPEC_MODE_CENTER;
             gRadio.show_preset = 0;
             listening          = false;
+            toggle_rx(false);
             SYSTEM_DelayMs(140);
         } else if (k == KEY_MENU) {
-            // Меню на кнопке M
             listening = false;
-            set_rx_audio(false);
             US8ITA_RunSimpleMenu();
         } else if (k == KEY_UP) {
-            // Плавная перестройка вверх по частоте
             uint32_t st = STEP_TABLE_10HZ[gRadio.step_idx % 7];
             if (gRadio.freq_10hz + st <= 130000000u) {
                 gRadio.freq_10hz += st;
@@ -703,10 +739,10 @@ void US8ITA_RunSpectrum(void)
             gRadio.spec_mode    = SPEC_MODE_CENTER;
             gRadio.show_preset  = 0;
             listening           = false;
+            toggle_rx(false);
             sync_to_native_vfo();
             SYSTEM_DelayMs(60);
         } else if (k == KEY_DOWN) {
-            // Плавная перестройка вниз по частоте
             uint32_t st = STEP_TABLE_10HZ[gRadio.step_idx % 7];
             if (gRadio.freq_10hz > 1800000u + st) {
                 gRadio.freq_10hz -= st;
@@ -716,10 +752,11 @@ void US8ITA_RunSpectrum(void)
             gRadio.spec_mode    = SPEC_MODE_CENTER;
             gRadio.show_preset  = 0;
             listening           = false;
+            toggle_rx(false);
             sync_to_native_vfo();
             SYSTEM_DelayMs(60);
         } else if (k == KEY_EXIT) {
-            set_rx_audio(false);
+            toggle_rx(false);
             sync_to_native_vfo();
             SYSTEM_DelayMs(180);
             return;
@@ -735,6 +772,7 @@ void US8ITA_RunSpectrum(void)
             gRadio.spec_mode    = SPEC_MODE_CENTER;
             gRadio.show_preset  = 1;
             listening           = false;
+            toggle_rx(false);
             sync_to_native_vfo();
             SYSTEM_DelayMs(160);
         }
