@@ -38,11 +38,19 @@ jobs:
       - name: Подключить модуль US8ITA
         run: |
           mkdir -p src/app src/App
-          cp app/us8ita_pack.h src/app/us8ita_pack.h
-          cp app/us8ita_pack.h src/App/us8ita_pack.h
           python3 - << 'PY'
           from pathlib import Path
           import re
+
+          pack_txt = Path("app/us8ita_pack.h").read_text(encoding="utf-8", errors="ignore")
+          if "bk4819.h" not in pack_txt:
+              pack_txt = pack_txt.replace(
+                  "#include <stdint.h>",
+                  '#include <stdint.h>\n#include "driver/bk4819.h"',
+                  1,
+              )
+          Path("src/app/us8ita_pack.h").write_text(pack_txt, encoding="utf-8")
+          Path("src/App/us8ita_pack.h").write_text(pack_txt, encoding="utf-8")
 
           def find_file(rel_lower):
               for p in Path("src").rglob("*"):
@@ -50,18 +58,24 @@ jobs:
                       return p
               return None
 
-          def inject_include(path):
+          def inject_include_after_existing(path):
               if not path:
                   return False
               txt = path.read_text(encoding="utf-8", errors="ignore")
-              inc = '#include "app/us8ita_pack.h"\n'
-              if inc not in txt:
-                  txt = inc + txt
-                  path.write_text(txt, encoding="utf-8")
+              inc = '#include "app/us8ita_pack.h"'
+              if inc in txt:
+                  return True
+              lines = txt.splitlines(keepends=True)
+              insert_at = 0
+              for i, line in enumerate(lines):
+                  if line.lstrip().startswith("#include"):
+                      insert_at = i + 1
+              lines.insert(insert_at, inc + "\n")
+              path.write_text("".join(lines), encoding="utf-8")
               return True
 
           welcome = find_file("ui/welcome.c")
-          if inject_include(welcome):
+          if inject_include_after_existing(welcome):
               txt = welcome.read_text(encoding="utf-8", errors="ignore")
               new_txt, n = re.subn(
                   r"(ST7565_BlitFullScreen\s*\(\s*\)\s*;)",
@@ -73,7 +87,7 @@ jobs:
               print(f"welcome.c patched: {n}")
 
           main_c = find_file("ui/main.c")
-          if inject_include(main_c):
+          if inject_include_after_existing(main_c):
               txt = main_c.read_text(encoding="utf-8", errors="ignore")
               if "US8ITA_TX_EMBLEM_32x16" not in txt:
                   helper = (
