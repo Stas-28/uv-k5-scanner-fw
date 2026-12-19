@@ -185,6 +185,15 @@ static bool is_native_vhf_uhf_tx(uint32_t f)
     return (f >= 13600000u && f <= 17400000u) || (f >= 40000000u && f <= 47000000u);
 }
 
+// Ключевая функция fagci / Karina: перезапускает VCO/PLL (REG_30: 0x0000 -> 0xBFF1) на каждой частоте
+static void spectrum_set_f(uint32_t f)
+{
+    BK4819_SetFrequency(f);
+    BK4819_PickRXFilterPathBasedOnFrequency(f);
+    BK4819_WriteRegister(BK4819_REG_30, 0x0000u);
+    BK4819_WriteRegister(BK4819_REG_30, 0xBFF1u);
+}
+
 static void toggle_rx(bool on)
 {
     if (s_rx_is_open == on) {
@@ -193,7 +202,6 @@ static void toggle_rx(bool on)
     s_rx_is_open = on;
     if (on) {
         bool is_am = (gRadio.mod == MOD_AM || gRadio.mod == MOD_USB);
-        BK4819_RX_TurnOn();
         BK4819_SetAF(is_am ? BK4819_AF_AM : BK4819_AF_OPEN);
         GPIO_SetBit(&GPIOC->DATA, GPIOC_PIN_AUDIO_PATH);
         BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, true);
@@ -221,7 +229,7 @@ static void sync_to_native_vfo(void)
     gCurrentVfo = info;
     RADIO_ConfigureSquelchAndOutputPower(info);
     RADIO_SetupRegisters(true);
-    BK4819_RX_TurnOn();
+    spectrum_set_f(gRadio.freq_10hz);
 }
 
 static int16_t rssi_to_dbm(uint16_t rssi)
@@ -229,12 +237,13 @@ static int16_t rssi_to_dbm(uint16_t rssi)
     return (int16_t)(rssi / 2u) - 160;
 }
 
-static int16_t sql_threshold_dbm(void)
+// Сырой порог RSSI как в fagci / Karina: SQL=0 открыт всегда, SQL=1..9 от 70 до 230
+static uint16_t sql_threshold_rssi(void)
 {
     if (gRadio.sql_level == 0) {
-        return -145;
+        return 0u;
     }
-    return -128 + (int16_t)gRadio.sql_level * 6;
+    return (uint16_t)(50u + (uint16_t)gRadio.sql_level * 20u);
 }
 
 static bool is_peak_above_sql(uint16_t rssi, bool already_open)
@@ -242,11 +251,30 @@ static bool is_peak_above_sql(uint16_t rssi, bool already_open)
     if (gRadio.sql_level == 0) {
         return true;
     }
-    int16_t dbm = rssi_to_dbm(rssi);
-    int16_t thr = sql_threshold_dbm() - (already_open ? 4 : 0);
-    return dbm >= thr;
+    uint16_t thr = sql_threshold_rssi();
+    if (already_open && thr > 8u) {
+        thr -= 8u;
+    }
+    return rssi >= thr;
 }
 
+// Высота столбика и линейки SQL в общей шкале сырого RSSI (40..260 -> 1..39 px)
+static uint8_t rssi_to_bar_height(uint16_t rssi)
+{
+    if (rssi <= 40u) {
+        return 1u;
+    }
+    uint16_t h = ((uint32_t)(rssi - 40u) * (SPEC_BOT_Y - SPEC_TOP_Y - 1u)) / 220u;
+    if (h < 1u) {
+        h = 1u;
+    }
+    if (h > (SPEC_BOT_Y - SPEC_TOP_Y - 1u)) {
+        h = SPEC_BOT_Y - SPEC_TOP_Y - 1u;
+    }
+    return (uint8_t)h;
+}
+
+// Точная доводка вокруг найденного пика с реальным перезапуском PLL (spectrum_set_f)
 static uint32_t fine_tune_peak(uint32_t approx_freq, uint32_t step)
 {
     if (step == 0u) {
@@ -256,13 +284,13 @@ static uint32_t fine_tune_peak(uint32_t approx_freq, uint32_t step)
     uint32_t best_f = base;
     uint16_t best_r = 0;
 
-    for (int8_t d = -6; d <= 6; d++) {
+    for (int8_t d = -4; d <= 4; d++) {
         int32_t cand = (int32_t)base + (int32_t)d * (int32_t)step;
         if (cand < 1800000 || cand > 130000000) {
             continue;
         }
-        BK4819_SetFrequency((uint32_t)cand);
-        SYSTEM_DelayMs(3);
+        spectrum_set_f((uint32_t)cand);
+        SYSTEM_DelayMs(4);
         uint16_t r = BK4819_GetRSSI();
         if (r > best_r) {
             best_r = r;
@@ -270,18 +298,6 @@ static uint32_t fine_tune_peak(uint32_t approx_freq, uint32_t step)
         }
     }
     return best_f;
-}
-
-static uint8_t dbm_to_bar_height(int16_t dbm)
-{
-    int16_t h = ((dbm + 140) * (SPEC_BOT_Y - SPEC_TOP_Y - 1)) / 80;
-    if (h < 1) {
-        h = 1;
-    }
-    if (h > (SPEC_BOT_Y - SPEC_TOP_Y - 1)) {
-        h = SPEC_BOT_Y - SPEC_TOP_Y - 1;
-    }
-    return (uint8_t)h;
 }
 
 static void format_s_meter(uint16_t rssi, char *out, size_t len)
@@ -336,7 +352,7 @@ static void draw_s_meter_bar(uint16_t rssi)
 
 static void draw_sql_line(void)
 {
-    uint8_t h = (gRadio.sql_level == 0) ? 1u : dbm_to_bar_height(sql_threshold_dbm());
+    uint8_t h = (gRadio.sql_level == 0) ? 1u : rssi_to_bar_height(sql_threshold_rssi());
     uint8_t y = (uint8_t)(SPEC_BOT_Y - h);
     for (uint8_t x = 0; x < 128u; x += 4u) {
         set_pixel(x, y);
@@ -631,7 +647,7 @@ void US8ITA_RunSpectrum(void)
 
         if (listening) {
             active_rssi = BK4819_GetRSSI();
-            s_spec_h[peak_idx] = dbm_to_bar_height(rssi_to_dbm(active_rssi));
+            s_spec_h[peak_idx] = rssi_to_bar_height(active_rssi);
             if (is_peak_above_sql(active_rssi, true)) {
                 hold_ticks = 20;
             } else if (hold_ticks > 0) {
@@ -641,6 +657,7 @@ void US8ITA_RunSpectrum(void)
                 toggle_rx(false);
             }
         } else {
+            // Алгоритм fagci / Karina: на каждом бине перезапускается REG_30 (0x0000 -> 0xBFF1)
             toggle_rx(false);
             uint32_t span      = f_end - f_start;
             uint16_t peak_rssi = 0;
@@ -649,10 +666,10 @@ void US8ITA_RunSpectrum(void)
 
             for (uint8_t i = 0; i < SPEC_BINS; i++) {
                 uint32_t f = f_start + ((span * i) / (SPEC_BINS - 1u));
-                BK4819_SetFrequency(f);
-                SYSTEM_DelayMs(3);
+                spectrum_set_f(f);
+                SYSTEM_DelayMs(5);
                 uint16_t rssi = BK4819_GetRSSI();
-                s_spec_h[i] = dbm_to_bar_height(rssi_to_dbm(rssi));
+                s_spec_h[i] = rssi_to_bar_height(rssi);
                 if (rssi > peak_rssi) {
                     peak_rssi = rssi;
                     peak_freq = f;
@@ -670,16 +687,15 @@ void US8ITA_RunSpectrum(void)
                     : fine_tune_peak(peak_freq, step);
                 listen_freq         = tuned;
                 gRadio.tx_freq_10hz = tuned;
-                BK4819_SetFrequency(listen_freq);
-                BK4819_RX_TurnOn();
-                SYSTEM_DelayMs(4);
+                spectrum_set_f(listen_freq);
+                SYSTEM_DelayMs(5);
                 active_rssi        = BK4819_GetRSSI();
-                s_spec_h[peak_idx] = dbm_to_bar_height(rssi_to_dbm(active_rssi));
+                s_spec_h[peak_idx] = rssi_to_bar_height(active_rssi);
                 listening          = true;
                 hold_ticks         = 20;
                 toggle_rx(true);
             } else {
-                BK4819_SetFrequency(gRadio.freq_10hz);
+                spectrum_set_f(gRadio.freq_10hz);
             }
         }
 
@@ -741,7 +757,6 @@ void US8ITA_RunSpectrum(void)
 
         KEY_Code_t k = KEYBOARD_Poll();
         if (k == KEY_F) {
-            // Прямой ввод центральной частоты по кнопке F
             listening = false;
             if (run_direct_freq_input()) {
                 listen_freq = gRadio.freq_10hz;
