@@ -49,10 +49,9 @@ jobs:
                   1,
               )
           pack = pack.replace("BK4819_REG_40", "(BK4819_REGISTER_t)0x40")
-          pack = re.sub(
-              r"BK4819_SetFilterBandwidth\(([^,)]+)\)",
-              r"BK4819_SetFilterBandwidth(\1, false)",
-              pack,
+          pack = pack.replace(
+              "BK4819_SetFilterBandwidth((BK4819_FilterBandwidth_t)p->rx_bw_enum);",
+              "BK4819_SetFilterBandwidth((BK4819_FilterBandwidth_t)p->rx_bw_enum, false);",
           )
 
           for folder in ("src/app", "src/App", "src/ui", "src/App/ui"):
