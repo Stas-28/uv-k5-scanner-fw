@@ -17,7 +17,7 @@
 
 typedef struct {
     uint8_t  band_idx;     // 0..8 (CB 27 .. PMR446)
-    uint8_t  preset_idx;   // 0..25 (2M CALL, 2M SSB, ISS, 70CM, PMR, LPD, AIR, MAR, SATCOM)
+    uint8_t  preset_idx;   // 0..24 (0 = VHF CALL 145.500, 1..15 = SATCOM)
     uint8_t  show_preset;  // 1 = показывать имя канала в верхней строке
     uint8_t  mod;          // MOD_FM / MOD_AM / MOD_USB (единая для RX и TX)
     uint8_t  step_idx;     // 0..6
@@ -633,14 +633,21 @@ static void run_native_tx(void)
 
 void US8ITA_RunSpectrum(void)
 {
-    if (gCurrentVfo && gCurrentVfo->pRX && gCurrentVfo->pRX->Frequency >= 1800000u) {
+    if (gRadio.show_preset) {
+        const Us8itaPreset_t *pr = &US8ITA_PRESETS[gRadio.preset_idx % US8ITA_PRESET_COUNT];
+        gRadio.freq_10hz    = pr->rx_10hz;
+        gRadio.tx_freq_10hz = pr->tx_10hz;
+        gRadio.mod          = pr->mod;
+    } else if (gCurrentVfo && gCurrentVfo->pRX && gCurrentVfo->pRX->Frequency >= 1800000u) {
         gRadio.freq_10hz    = gCurrentVfo->pRX->Frequency;
         gRadio.tx_freq_10hz = (gCurrentVfo->pTX && gCurrentVfo->pTX->Frequency >= 1800000u)
                                 ? gCurrentVfo->pTX->Frequency
                                 : gRadio.freq_10hz;
-        gRadio.pwr_idx      = gCurrentVfo->OUTPUT_POWER % 3;
-        gRadio.sql_level    = gEeprom.SQUELCH_LEVEL % 10;
     }
+    if (gCurrentVfo) {
+        gRadio.pwr_idx = gCurrentVfo->OUTPUT_POWER % 3;
+    }
+    gRadio.sql_level = gEeprom.SQUELCH_LEVEL % 10;
 
     uint8_t  peak_idx    = SPEC_BINS / 2u;
     uint8_t  hold_ticks  = 0;
@@ -723,8 +730,10 @@ void US8ITA_RunSpectrum(void)
                 uint32_t tuned = (gRadio.sql_level == 0)
                     ? gRadio.freq_10hz
                     : fine_tune_peak(peak_freq, step);
-                listen_freq         = tuned;
-                gRadio.tx_freq_10hz = tuned;
+                listen_freq = tuned;
+                if (!gRadio.show_preset) {
+                    gRadio.tx_freq_10hz = tuned;
+                }
                 SetF(listen_freq);
                 active_rssi           = GetRssi();
                 rssiHistory[peak_idx] = active_rssi;
