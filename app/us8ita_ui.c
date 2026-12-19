@@ -17,7 +17,7 @@
 
 typedef struct {
     uint8_t  band_idx;     // 0..8 (CB 27 .. PMR446)
-    uint8_t  preset_idx;   // 0..24 (SATCOM, вызывные, МКС, авиа, морской, LPD/PMR)
+    uint8_t  preset_idx;   // 0..25 (2M CALL, 2M SSB, ISS, 70CM, PMR, LPD, AIR, MAR, SATCOM)
     uint8_t  show_preset;  // 1 = показывать имя канала в верхней строке
     uint8_t  mod;          // MOD_FM / MOD_AM / MOD_USB
     uint8_t  step_idx;     // 0..6
@@ -31,13 +31,14 @@ typedef struct {
     uint8_t  span_idx;     // 0..4 (±250 кГц .. ±5.0 МГц)
     uint8_t  menu_idx;     // 0..8
     uint32_t freq_10hz;    // Текущая частота RX (и центр панорамы)
-    uint32_t tx_freq_10hz; // Частота TX (равна freq_10hz или со сдвигом для SATCOM)
+    uint32_t tx_freq_10hz; // Частота TX (равна freq_10hz или со сдвигом)
 } SimpleRadioState_t;
 
 static const uint16_t STEP_TABLE_10HZ[7] = { 250, 500, 625, 833, 1000, 1250, 2500 };
-static const char *const PWR_NAMES[3]  = { "LOW", "MID", "HIGH" };
-static const char PWR_CHAR[3]          = { 'L', 'M', 'H' };
-static const char *const MOD_NAMES[3]  = { "FM", "AM", "USB" };
+static const uint8_t  PWR_BIAS_TABLE[3] = { 42, 85, 135 };
+static const char *const PWR_NAMES[3]   = { "LOW", "MID", "HIGH" };
+static const char PWR_CHAR[3]           = { 'L', 'M', 'H' };
+static const char *const MOD_NAMES[3]   = { "FM", "AM", "USB" };
 
 static const char *const SIMPLE_MENU_NAMES[9] = {
     "1 BAND",
@@ -52,7 +53,7 @@ static const char *const SIMPLE_MENU_NAMES[9] = {
 };
 
 SimpleRadioState_t gRadio = {
-    .band_idx     = 4,
+    .band_idx     = 2,
     .preset_idx   = 0,
     .show_preset  = 1,
     .mod          = MOD_FM,
@@ -66,8 +67,8 @@ SimpleRadioState_t gRadio = {
     .spec_mode    = SPEC_MODE_CENTER,
     .span_idx     = 1,
     .menu_idx     = 0,
-    .freq_10hz    = 25555000,
-    .tx_freq_10hz = 29655000
+    .freq_10hz    = 14550000,
+    .tx_freq_10hz = 14550000
 };
 
 static uint16_t s_vox_hold = 0;
@@ -173,12 +174,20 @@ static bool is_ptt_pressed(void)
     return !GPIO_CheckBit(&GPIOC->DATA, GPIOC_PIN_PTT);
 }
 
+static bool is_native_vhf_uhf_tx(uint32_t f)
+{
+    return (f >= 13600000u && f <= 17400000u) || (f >= 40000000u && f <= 47000000u);
+}
+
 static void set_rx_audio(bool open)
 {
     if (open) {
+        bool is_am = (gRadio.mod == MOD_AM || gRadio.mod == MOD_USB);
+        BK4819_SetAF(is_am ? BK4819_AF_AM : BK4819_AF_OPEN);
         GPIO_SetBit(&GPIOC->DATA, GPIOC_PIN_AUDIO_PATH);
         BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, true);
     } else {
+        BK4819_SetAF(BK4819_AF_MUTE);
         GPIO_ClearBit(&GPIOC->DATA, GPIOC_PIN_AUDIO_PATH);
         BK4819_ToggleGpioOut(BK4819_GPIO6_PIN2_GREEN, false);
     }
@@ -201,11 +210,22 @@ static void sync_to_native_vfo(void)
     gCurrentVfo = info;
     RADIO_ConfigureSquelchAndOutputPower(info);
     RADIO_SetupRegisters(true);
+    BK4819_RX_TurnOn();
 }
 
 static int16_t rssi_to_dbm(uint16_t rssi)
 {
     return (int16_t)(rssi / 2u) - 160;
+}
+
+static bool is_squelch_open_for_rssi(uint16_t rssi)
+{
+    if (gRadio.sql_level == 0) {
+        return true;
+    }
+    int16_t dbm = rssi_to_dbm(rssi);
+    int16_t thr_dbm = -128 + (int16_t)gRadio.sql_level * 6;
+    return dbm >= thr_dbm;
 }
 
 static void format_s_meter(uint16_t rssi, char *out, size_t len)
@@ -396,6 +416,7 @@ void US8ITA_RunSimpleMenu(void)
     }
 }
 
+// Передача на любой частоте 18–1300 МГц (включая 27 МГц и SATCOM, кроме провала 630–840 МГц)
 static void run_native_tx(void)
 {
     uint32_t txf = gRadio.tx_freq_10hz ? gRadio.tx_freq_10hz : gRadio.freq_10hz;
@@ -407,12 +428,28 @@ static void run_native_tx(void)
 
     uint8_t use_dsb = 0;
     us8ita_resolve_tx_mod(gRadio.mod, gRadio.tx_policy, &use_dsb);
+    uint8_t bias = PWR_BIAS_TABLE[gRadio.pwr_idx % 3];
 
     sync_to_native_vfo();
-    FUNCTION_Select(FUNCTION_TRANSMIT);
-    RADIO_SetTxParameters();
-    if (use_dsb) {
-        bk4819_enter_dsb_tx(gCurrentVfo->TXP_CalculatedSetting, txf);
+    if (is_native_vhf_uhf_tx(txf)) {
+        FUNCTION_Select(FUNCTION_TRANSMIT);
+        RADIO_SetTxParameters();
+        bias = gCurrentVfo->TXP_CalculatedSetting;
+        if (use_dsb) {
+            bk4819_enter_dsb_tx(bias, txf);
+        }
+    } else {
+        // Прямой запуск синтезатора и PA вне 136–174 / 400–470 МГц (включая CB 27 МГц)
+        BK4819_SetFrequency(txf);
+        us8ita_apply_bw(use_dsb, gRadio.fm_bw_idx, 1200u);
+        BK4819_PrepareTransmit();
+        BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, true);
+        BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, true);
+        if (use_dsb) {
+            bk4819_enter_dsb_tx(bias, txf);
+        } else {
+            BK4819_SetupPowerAmplifier(bias, txf);
+        }
     }
     draw_tx_overlay(use_dsb != 0);
 
@@ -426,6 +463,9 @@ static void run_native_tx(void)
     if (use_dsb) {
         bk4819_restore_normal_tx(txf);
     }
+    BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, false);
+    BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, false);
+    BK4819_SetupPowerAmplifier(0, 0);
     FUNCTION_Select(FUNCTION_FOREGROUND);
     sync_to_native_vfo();
 }
@@ -444,7 +484,6 @@ void US8ITA_RunSpectrum(void)
     uint32_t digits_khz = 0;
     uint8_t  digit_cnt  = 0;
     uint8_t  frame_cnt  = 0;
-    bool     squelch_open = false;
     sync_to_native_vfo();
     SYSTEM_DelayMs(180);
 
@@ -463,9 +502,8 @@ void US8ITA_RunSpectrum(void)
             f_end = f_start + 50000u;
         }
 
-        // Обновляем свип панорамы только когда шумодав закрыт, чтобы не рвать слышимый сигнал
-        if (!squelch_open && (frame_cnt & 3u) == 0u) {
-            set_rx_audio(false);
+        if ((frame_cnt & 7u) == 0u) {
+            BK4819_SetAF(BK4819_AF_MUTE);
             uint32_t span = f_end - f_start;
             for (uint8_t i = 0; i < 64; i++) {
                 uint32_t f = f_start + ((span * i) / 63u);
@@ -479,13 +517,13 @@ void US8ITA_RunSpectrum(void)
                 s_spec_bars[i] = h;
             }
             BK4819_SetFrequency(gRadio.freq_10hz);
-            SYSTEM_DelayMs(3);
+            BK4819_RX_TurnOn();
+            SYSTEM_DelayMs(4);
         }
         frame_cnt++;
 
         uint16_t center_rssi = BK4819_GetRSSI();
-        uint16_t sql_thr = (gRadio.sql_level == 0) ? 0u : (uint16_t)(55u + gRadio.sql_level * 14u);
-        squelch_open = (center_rssi >= sql_thr);
+        bool squelch_open = is_squelch_open_for_rssi(center_rssi);
         set_rx_audio(squelch_open);
 
         if (gRadio.scan_active && !squelch_open) {
@@ -501,7 +539,6 @@ void US8ITA_RunSpectrum(void)
         uint8_t is_dsb = (gRadio.mod != MOD_FM && gRadio.tx_policy == TX_POLICY_DSB_EXP) ? 1u : 0u;
         memset(gFrameBuffer, 0, sizeof(gFrameBuffer));
 
-        // Строка 0: имя канала / диапазон / CTR, модуляция, полоса, мощность
         char top[24];
         const char *tag;
         if (gRadio.show_preset) {
@@ -518,7 +555,6 @@ void US8ITA_RunSpectrum(void)
                  PWR_CHAR[gRadio.pwr_idx % 3]);
         draw_line_small(top, 0, false);
 
-        // Строка 1: частота по центру и S-метр IARU R1
         char mid[24];
         if (digit_cnt > 0) {
             snprintf(mid, sizeof(mid), "IN:%lu KHZ M=OK", (unsigned long)digits_khz);
