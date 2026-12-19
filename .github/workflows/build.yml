@@ -17,12 +17,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-arm-none-eabi python3 python3-crcmod git
 
-      - name: Скачать минимальный аппаратный скелет UV-K5 V1
+      - name: Скачать родную базу UV-K5 V1
         run: |
           URL="https://github.com"
           git clone --depth 1 --recurse-submodules --shallow-submodules "${URL}/DualTachyon/uv-k5-firmware.git" src
 
-      - name: Подключить модуль US8ITA как основной экран рации
+      - name: Добавить надстройку US8ITA поверх родной прошивки
         run: |
           python3 - << 'PY'
           from pathlib import Path
@@ -49,6 +49,20 @@ jobs:
               mk_txt = mk_txt.replace("app/app.o", "app/app.o\nOBJS += app/us8ita_ui.o", 1)
           mk.write_text(mk_txt, encoding="utf-8")
 
+          # Расширяем нижнюю границу первого диапазона до 18 МГц (чтобы вводились 27 МГц и КВ)
+          freq_c = Path("src/frequencies.c")
+          if freq_c.exists():
+              ftxt = freq_c.read_text(encoding="utf-8", errors="ignore")
+              ftxt = re.sub(r"\b5000000\b", "1800000", ftxt, count=1)
+              freq_c.write_text(ftxt, encoding="utf-8")
+
+          # Снимаем программную блокировку F Lock в radio.c
+          radio = Path("src/radio.c")
+          if radio.exists():
+              rtxt = radio.read_text(encoding="utf-8", errors="ignore")
+              rtxt = re.sub(r"(gEeprom\.F_LOCK\s*!=\s*F_LOCK_NONE)", "0", rtxt)
+              radio.write_text(rtxt, encoding="utf-8")
+
           # Чистый экран запуска: только строка версии US8ITA v1.0 без напряжения
           welcome = Path("src/ui/welcome.c")
           if welcome.exists():
@@ -60,19 +74,21 @@ jobs:
               )
               welcome.write_text(wtxt, encoding="utf-8")
 
-          # Запускаем наш экран панорамы и меню напрямую в главном цикле main()
-          main_c = Path("src/main.c")
-          mtxt = main_c.read_text(encoding="utf-8", errors="ignore")
-          if "US8ITA_RunSpectrum" not in mtxt:
-              mtxt = "extern void US8ITA_RunSpectrum(void);\n" + mtxt
-              mtxt, n_main = re.subn(
-                  r"(while\s*\(\s*1\s*\)\s*\{)",
-                  r"\1\n        US8ITA_RunSpectrum();",
-                  mtxt,
+          # Подключаем панораму US8ITA_RunSpectrum на F+5 (ACTION_NOAA) поверх родного цикла
+          action = Path("src/app/action.c")
+          if action.exists():
+              atxt = action.read_text(encoding="utf-8", errors="ignore")
+              proto = "extern void US8ITA_RunSpectrum(void);\nextern void US8ITA_RunSimpleMenu(void);\n"
+              if "US8ITA_RunSpectrum" not in atxt:
+                  atxt = proto + atxt
+              atxt, n_noaa = re.subn(
+                  r"(void\s+ACTION_NOAA\s*\([^)]*\)\s*\{)",
+                  r"\1\n    gWasFKeyPressed = false;\n    US8ITA_RunSpectrum();\n    return;",
+                  atxt,
                   count=1,
               )
-              main_c.write_text(mtxt, encoding="utf-8")
-              print(f"HOOKED main.c loop: {n_main}")
+              action.write_text(atxt, encoding="utf-8")
+              print(f"HOOKED ACTION_NOAA -> US8ITA_RunSpectrum: {n_noaa}")
           PY
 
       - name: Собрать uv_k5_scanner_v1.bin
