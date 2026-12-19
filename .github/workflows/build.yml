@@ -47,7 +47,9 @@ jobs:
           mk_txt = mk.read_text(encoding="utf-8", errors="ignore")
           if "app/us8ita_ui.o" not in mk_txt:
               mk_txt = mk_txt.replace("app/app.o", "app/app.o\nOBJS += app/us8ita_ui.o", 1)
-              mk.write_text(mk_txt, encoding="utf-8")
+          # Убираем неиспользуемый штатный экран app/fm.o (driver/bk1080.o остаётся)
+          mk_txt = mk_txt.replace("app/fm.o", "")
+          mk.write_text(mk_txt, encoding="utf-8")
 
           # Чистый экран запуска: только строка версии US8ITA v1.0 без напряжения
           welcome = Path("src/ui/welcome.c")
