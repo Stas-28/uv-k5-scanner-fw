@@ -74,8 +74,14 @@ jobs:
                   return True
               lines = txt.splitlines(keepends=True)
               insert_at = 0
+              depth = 0
               for i, line in enumerate(lines):
-                  if line.lstrip().startswith("#include"):
+                  s = line.lstrip()
+                  if s.startswith(("#if ", "#ifdef ", "#ifndef ")):
+                      depth += 1
+                  elif s.startswith("#endif") and depth > 0:
+                      depth -= 1
+                  elif depth == 0 and s.startswith("#include"):
                       insert_at = i + 1
               lines.insert(insert_at, inc + "\n")
               path.write_text("".join(lines), encoding="utf-8")
@@ -86,7 +92,7 @@ jobs:
               txt = welcome.read_text(encoding="utf-8", errors="ignore")
               new_txt, n = re.subn(
                   r"(ST7565_BlitFullScreen\s*\(\s*\)\s*;)",
-                  r'    UI_PrintStringSmallBold(FW_VERSION_STR, 0, 127, 4);\n    \1',
+                  r'    UI_PrintStringSmallBold("US8ITA v1.0", 0, 127, 4);\n    \1',
                   txt,
                   count=1,
               )
