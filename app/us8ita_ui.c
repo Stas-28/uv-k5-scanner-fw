@@ -266,17 +266,17 @@ static uint16_t sql_threshold_rssi(void)
     if (gRadio.sql_level == 0) {
         return 0u;
     }
-    return (uint16_t)(50u + (uint16_t)gRadio.sql_level * 20u);
+    return (uint16_t)(rssiMin + 8u + (uint16_t)gRadio.sql_level * 10u);
 }
 
 static bool is_peak_above_sql(uint16_t rssi, bool already_open)
 {
     if (gRadio.sql_level == 0) {
-        return true;
+        return false;
     }
     uint16_t thr = sql_threshold_rssi();
-    if (already_open && thr > 8u) {
-        thr -= 8u;
+    if (already_open && thr > 4u) {
+        thr -= 4u;
     }
     return rssi >= thr;
 }
@@ -673,10 +673,11 @@ void US8ITA_RunSpectrum(void)
             active_rssi = GetRssi();
             rssiHistory[peak_idx] = active_rssi;
             if (is_peak_above_sql(active_rssi, true)) {
-                hold_ticks = 20;
+                hold_ticks = 8;
             } else if (hold_ticks > 0) {
                 hold_ticks--;
             } else {
+                rssiHistory[peak_idx] = rssiMin;
                 listening = false;
                 toggle_rx(false);
             }
@@ -724,7 +725,7 @@ void US8ITA_RunSpectrum(void)
                 active_rssi           = GetRssi();
                 rssiHistory[peak_idx] = active_rssi;
                 listening             = true;
-                hold_ticks            = 20;
+                hold_ticks            = 8;
                 toggle_rx(true);
             } else {
                 SetF(gRadio.freq_10hz);
