@@ -56,13 +56,13 @@ jobs:
               rtxt = re.sub(r"(gEeprom\.F_LOCK\s*!=\s*F_LOCK_NONE)", "0", rtxt)
               radio.write_text(rtxt, encoding="utf-8")
 
-          # Строка версии US8ITA v1.0 на экране включения
+          # Чистый экран запуска: убираем напряжение и оставляем только US8ITA v1.0
           welcome = Path("src/ui/welcome.c")
           if welcome.exists():
               wtxt = welcome.read_text(encoding="utf-8", errors="ignore")
               wtxt = re.sub(
                   r"(ST7565_BlitFullScreen\s*\(\s*\)\s*;)",
-                  r'    memset(gFrameBuffer[4], 0, 128);\n    UI_PrintString("US8ITA v1.0", 0, 127, 4, 10, true);\n    \1',
+                  r'    memset(gFrameBuffer, 0, sizeof(gFrameBuffer));\n    UI_PrintString("US8ITA v1.0", 0, 127, 3, 10, true);\n    \1',
                   wtxt,
               )
               welcome.write_text(wtxt, encoding="utf-8")
