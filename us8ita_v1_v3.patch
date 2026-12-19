@@ -1,0 +1,58 @@
+--- a/ui/welcome.c
++++ b/ui/welcome.c
+@@ -1,4 +1,5 @@
+ #include "ui/welcome.h"
++#include "app/us8ita_pack.h"
+ 
+ void UI_DisplayWelcome(void)
+ {
+@@ -12,5 +13,6 @@ void UI_DisplayWelcome(void)
++    UI_PrintStringSmallBold(FW_VERSION_STR, 0, 127, 4);
+     ST7565_BlitFullScreen();
+ }
+--- a/radio.c
++++ b/radio.c
+@@ -1,5 +1,6 @@
+ #include "radio.h"
+ #include "driver/bk4819.h"
++#include "app/us8ita_pack.h"
+ 
+ void RADIO_SetTxParameters(void)
+ {
+@@ -15,6 +16,13 @@ void RADIO_SetTxParameters(void)
++    uint8_t use_dsb = 0;
++    us8ita_resolve_tx_mod(gEeprom.VfoInfo[gEeprom.TX_VFO].Modulation,
++                          gEeprom.TX_POLICY,
++                          &use_dsb);
++    us8ita_apply_bw(use_dsb, gEeprom.FM_BW_IDX, cal_dev);
++    if (use_dsb) {
++        bk4819_enter_dsb_tx(normal_bias, tx_freq_10hz);
++    }
+ }
+--- a/app/app.c
++++ b/app/app.c
+@@ -1,5 +1,6 @@
+ #include "app/app.h"
+ #include "driver/bk4819.h"
++#include "app/us8ita_pack.h"
+ 
+ void APP_TimeSlice10ms(void)
+ {
+@@ -18,4 +19,7 @@ void APP_TimeSlice10ms(void)
++    if (gCurrentFunction == FUNCTION_TRANSMIT && gUs8itaDsbActive) {
++        bk4819_dsb_envelope_step(gCurrentTxFreq10hz);
++    }
+ }
+--- a/ui/main.c
++++ b/ui/main.c
+@@ -1,5 +1,6 @@
+ #include "ui/main.h"
+ #include "driver/st7565.h"
++#include "app/us8ita_pack.h"
+ 
+ static void UI_DrawTxBanner(uint8_t is_dsb)
+ {
+@@ -10,4 +11,7 @@ static void UI_DrawTxBanner(uint8_t is_dsb)
++    ST7565_DrawBitmap(48, 0, 32, 16, US8ITA_TX_EMBLEM_32x16);
++    UI_PrintStringSmallBold(is_dsb ? "TX DSB 6K" : "TX FM", 0, 127, 2);
+ }
