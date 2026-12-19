@@ -595,9 +595,14 @@ static void run_native_tx(void)
         RADIO_SetTxParameters();
         BK4819_SelectFilter(txf);
         BK4819_SetFrequency(txf);
-        us8ita_apply_bw(use_dsb, gRadio.fm_bw_idx, 1200u);
         BK4819_PrepareTransmit();
         BK4819_ExitTxMute();
+        BK4819_TxOn_Beep();
+        us8ita_apply_bw(use_dsb, gRadio.fm_bw_idx, 1200u);
+        uint16_t reg40 = BK4819_ReadRegister((BK4819_REGISTER_t)0x40);
+        if ((reg40 & 0x0FFFu) == 0u) {
+            BK4819_WriteRegister((BK4819_REGISTER_t)0x40, (uint16_t)((reg40 & 0xE000u) | 0x14D6u));
+        }
         BK4819_ToggleGpioOut(BK4819_GPIO1_PIN29_PA_ENABLE, true);
         BK4819_ToggleGpioOut(BK4819_GPIO5_PIN1_RED, true);
         if (use_dsb) {
