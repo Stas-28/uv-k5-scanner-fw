@@ -22,7 +22,7 @@ jobs:
           URL="https://github.com"
           git clone --depth 1 --recurse-submodules --shallow-submodules "${URL}/DualTachyon/uv-k5-firmware.git" src
 
-      - name: Подключить модуль US8ITA и простое меню
+      - name: Подключить модуль US8ITA, панораму и меню из 8 пунктов
         run: |
           python3 - << 'PY'
           from pathlib import Path
@@ -40,23 +40,23 @@ jobs:
               d.mkdir(parents=True, exist_ok=True)
               (d / "us8ita_pack.h").write_text(pack, encoding="utf-8")
 
-          if Path("app/us8ita_ui.c").exists():
-              ui_src = Path("app/us8ita_ui.c").read_text(encoding="utf-8", errors="ignore")
-              ui_src = ui_src.replace("static const uint16_t", "static __attribute__((unused)) const uint16_t")
-              ui_src = ui_src.replace("static const char *const", "static __attribute__((unused)) const char *const")
-              Path("src/app/us8ita_ui.c").write_text(ui_src, encoding="utf-8")
-              mk = Path("src/Makefile")
-              mk_txt = mk.read_text(encoding="utf-8", errors="ignore")
-              if "app/us8ita_ui.o" not in mk_txt:
-                  mk_txt = mk_txt.replace("app/app.o", "app/app.o\nOBJS += app/us8ita_ui.o", 1)
-                  mk.write_text(mk_txt, encoding="utf-8")
+          ui_src = Path("app/us8ita_ui.c").read_text(encoding="utf-8", errors="ignore")
+          Path("src/app/us8ita_ui.c").write_text(ui_src, encoding="utf-8")
 
+          mk = Path("src/Makefile")
+          mk_txt = mk.read_text(encoding="utf-8", errors="ignore")
+          if "app/us8ita_ui.o" not in mk_txt:
+              mk_txt = mk_txt.replace("app/app.o", "app/app.o\nOBJS += app/us8ita_ui.o", 1)
+              mk.write_text(mk_txt, encoding="utf-8")
+
+          # Снимаем программную блокировку F Lock в radio.c
           radio = Path("src/radio.c")
           if radio.exists():
               rtxt = radio.read_text(encoding="utf-8", errors="ignore")
               rtxt = re.sub(r"(gEeprom\.F_LOCK\s*!=\s*F_LOCK_NONE)", "0", rtxt)
               radio.write_text(rtxt, encoding="utf-8")
 
+          # Строка версии US8ITA v1.0 на экране включения
           welcome = Path("src/ui/welcome.c")
           if welcome.exists():
               wtxt = welcome.read_text(encoding="utf-8", errors="ignore")
@@ -66,6 +66,28 @@ jobs:
                   wtxt,
               )
               welcome.write_text(wtxt, encoding="utf-8")
+
+          # Перехватываем реальные функции DualTachyon: F+5 (ACTION_NOAA) и F+8 (ACTION_VOX / ACTION_Power)
+          action = Path("src/app/action.c")
+          if action.exists():
+              atxt = action.read_text(encoding="utf-8", errors="ignore")
+              proto = "extern void US8ITA_RunSpectrum(void);\nextern void US8ITA_RunSimpleMenu(void);\n"
+              if "US8ITA_RunSpectrum" not in atxt:
+                  atxt = proto + atxt
+              atxt, n_noaa = re.subn(
+                  r"(void\s+ACTION_NOAA\s*\([^)]*\)\s*\{)",
+                  r"\1\n    gWasFKeyPressed = false;\n    US8ITA_RunSpectrum();\n    return;",
+                  atxt,
+                  count=1,
+              )
+              atxt, n_menu = re.subn(
+                  r"(void\s+ACTION_(?:VOX|Power|Scan)\s*\([^)]*\)\s*\{)",
+                  r"\1\n    gWasFKeyPressed = false;\n    US8ITA_RunSimpleMenu();\n    return;",
+                  atxt,
+                  count=1,
+              )
+              action.write_text(atxt, encoding="utf-8")
+              print(f"HOOKED action.c: noaa={n_noaa}, menu={n_menu}")
           PY
 
       - name: Собрать uv_k5_scanner_v1.bin
