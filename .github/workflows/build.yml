@@ -37,20 +37,28 @@ jobs:
 
       - name: Подключить модуль US8ITA
         run: |
-          mkdir -p src/app src/App
           python3 - << 'PY'
           from pathlib import Path
           import re
 
-          pack_txt = Path("app/us8ita_pack.h").read_text(encoding="utf-8", errors="ignore")
-          if "bk4819.h" not in pack_txt:
-              pack_txt = pack_txt.replace(
+          pack = Path("app/us8ita_pack.h").read_text(encoding="utf-8", errors="ignore")
+          if "stdbool.h" not in pack:
+              pack = pack.replace(
                   "#include <stdint.h>",
-                  '#include <stdint.h>\n#include "driver/bk4819.h"',
+                  '#include <stdint.h>\n#include <stdbool.h>\n#include "driver/bk4819.h"',
                   1,
               )
-          Path("src/app/us8ita_pack.h").write_text(pack_txt, encoding="utf-8")
-          Path("src/App/us8ita_pack.h").write_text(pack_txt, encoding="utf-8")
+          pack = pack.replace("BK4819_REG_40", "(BK4819_REGISTER_t)0x40")
+          pack = re.sub(
+              r"BK4819_SetFilterBandwidth\(([^,)]+)\)",
+              r"BK4819_SetFilterBandwidth(\1, false)",
+              pack,
+          )
+
+          for folder in ("src/app", "src/App", "src/ui", "src/App/ui"):
+              d = Path(folder)
+              d.mkdir(parents=True, exist_ok=True)
+              (d / "us8ita_pack.h").write_text(pack, encoding="utf-8")
 
           def find_file(rel_lower):
               for p in Path("src").rglob("*"):
@@ -58,11 +66,11 @@ jobs:
                       return p
               return None
 
-          def inject_include_after_existing(path):
+          def inject_include(path):
               if not path:
                   return False
               txt = path.read_text(encoding="utf-8", errors="ignore")
-              inc = '#include "app/us8ita_pack.h"'
+              inc = '#include "us8ita_pack.h"'
               if inc in txt:
                   return True
               lines = txt.splitlines(keepends=True)
@@ -75,7 +83,7 @@ jobs:
               return True
 
           welcome = find_file("ui/welcome.c")
-          if inject_include_after_existing(welcome):
+          if inject_include(welcome):
               txt = welcome.read_text(encoding="utf-8", errors="ignore")
               new_txt, n = re.subn(
                   r"(ST7565_BlitFullScreen\s*\(\s*\)\s*;)",
@@ -87,13 +95,19 @@ jobs:
               print(f"welcome.c patched: {n}")
 
           main_c = find_file("ui/main.c")
-          if inject_include_after_existing(main_c):
+          if inject_include(main_c):
               txt = main_c.read_text(encoding="utf-8", errors="ignore")
-              if "US8ITA_TX_EMBLEM_32x16" not in txt:
+              if "US8ITA_DrawTxBanner" not in txt:
                   helper = (
                       "\nstatic __attribute__((unused)) void US8ITA_DrawTxBanner(uint8_t is_dsb)\n"
                       "{\n"
-                      "    ST7565_DrawBitmap(48, 0, 32, 16, US8ITA_TX_EMBLEM_32x16);\n"
+                      "    for (uint8_t y = 0; y < 16; y++) {\n"
+                      "        for (uint8_t x = 0; x < 32; x++) {\n"
+                      "            if (US8ITA_TX_EMBLEM_32x16[y * 4 + (x >> 3)] & (0x80u >> (x & 7))) {\n"
+                      "                gFrameBuffer[y >> 3][48 + x] |= (uint8_t)(1u << (y & 7));\n"
+                      "            }\n"
+                      "        }\n"
+                      "    }\n"
                       '    UI_PrintStringSmallBold(is_dsb ? "TX DSB 6K" : "TX FM", 0, 127, 2);\n'
                       "}\n"
                   )
