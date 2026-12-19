@@ -2,6 +2,8 @@
 #define APP_US8ITA_PACK_H
 
 #include <stdint.h>
+#include <stdbool.h>
+#include "driver/bk4819.h"
 
 #define FW_VERSION_STR "US8ITA v1.0"
 
@@ -26,7 +28,7 @@ typedef enum {
 
 typedef struct {
     uint8_t rx_bw_enum;   // 0 = WIDE, 1 = NARROW, 2 = NARROWER
-    uint8_t dev_percent;  // Множитель к калибровке девиации в BK4819_REG_40
+    uint8_t dev_percent;  // Множитель к калибровке девиации в BK4819_REG_40<11:0>
     char    label[5];
 } BwPreset_t;
 
@@ -159,17 +161,31 @@ static inline const char *us8ita_get_bw_label(uint8_t is_dsb, uint8_t fm_bw_idx)
 static inline void us8ita_apply_bw(uint8_t is_dsb, uint8_t fm_bw_idx, uint16_t cal_dev)
 {
     const BwPreset_t *p = is_dsb ? &DSB_FIXED_BW : &FM_BW_TABLE[fm_bw_idx % 3];
-    uint16_t reg40_dev  = (uint16_t)(((uint32_t)cal_dev * p->dev_percent) / 100u);
+    uint16_t cur        = BK4819_ReadRegister((BK4819_REGISTER_t)0x40);
+    uint16_t base_dev   = cal_dev & 0x0FFFu;
+    uint16_t tuned_dev  = (uint16_t)(((uint32_t)base_dev * p->dev_percent) / 100u);
+    if (tuned_dev > 0x0FFFu) {
+        tuned_dev = 0x0FFFu;
+    }
 
     BK4819_SetFilterBandwidth((BK4819_FilterBandwidth_t)p->rx_bw_enum);
-    BK4819_WriteRegister(BK4819_REG_40, reg40_dev);
+    // REG_40<12> (0x1000) включает RF Tx Deviation; <11:0> задаёт уровень девиации
+    BK4819_WriteRegister(
+        (BK4819_REGISTER_t)0x40,
+        (uint16_t)((cur & 0xE000u) | 0x1000u | tuned_dev)
+    );
 }
 
 static inline void bk4819_enter_dsb_tx(uint8_t normal_bias, uint32_t freq_10hz)
 {
-    s_saved_reg40 = BK4819_ReadRegister(BK4819_REG_40);
+    s_saved_reg40 = BK4819_ReadRegister((BK4819_REGISTER_t)0x40);
     s_saved_bias  = normal_bias;
-    BK4819_WriteRegister(BK4819_REG_40, (uint16_t)((s_saved_reg40 * 8u) / 100u));
+    uint16_t base_dev = s_saved_reg40 & 0x0FFFu;
+    uint16_t dsb_dev  = (uint16_t)((base_dev * 8u) / 100u);
+    BK4819_WriteRegister(
+        (BK4819_REGISTER_t)0x40,
+        (uint16_t)((s_saved_reg40 & 0xE000u) | 0x1000u | (dsb_dev & 0x0FFFu))
+    );
     BK4819_SetupPowerAmplifier(0, freq_10hz);
 }
 
@@ -190,7 +206,7 @@ static inline void bk4819_dsb_envelope_step(uint32_t freq_10hz)
 
 static inline void bk4819_restore_normal_tx(uint32_t freq_10hz)
 {
-    BK4819_WriteRegister(BK4819_REG_40, s_saved_reg40);
+    BK4819_WriteRegister((BK4819_REGISTER_t)0x40, (uint16_t)(s_saved_reg40 | 0x1000u));
     BK4819_SetupPowerAmplifier(s_saved_bias, freq_10hz);
 }
 
