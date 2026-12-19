@@ -35,7 +35,7 @@ jobs:
           URL="https://github.com"
           git clone --depth 1 "${URL}/${REPO_PATH}" src
 
-      - name: Подключить модуль US8ITA
+      - name: Подключить модуль и все вызовы US8ITA
         run: |
           python3 - << 'PY'
           from pathlib import Path
@@ -53,6 +53,14 @@ jobs:
               "BK4819_SetFilterBandwidth((BK4819_FilterBandwidth_t)p->rx_bw_enum);",
               "BK4819_SetFilterBandwidth((BK4819_FilterBandwidth_t)p->rx_bw_enum, false);",
           )
+          pack += """
+          #ifndef US8ITA_RUNTIME_HOOKS_DEFINED
+          #define US8ITA_RUNTIME_HOOKS_DEFINED
+          static volatile uint8_t  gUs8itaDsbActive  = 0;
+          static volatile uint32_t gUs8itaTxFreq10hz = 0;
+          static uint16_t          gUs8itaVoxHold    = 0;
+          #endif
+          """
 
           for folder in ("src/app", "src/App", "src/ui", "src/App/ui"):
               d = Path(folder)
@@ -87,6 +95,10 @@ jobs:
               path.write_text("".join(lines), encoding="utf-8")
               return True
 
+          def inject_at_func_start(txt, func_name, snippet):
+              pat = re.compile(rf"(\b{func_name}\s*\([^;{{}}]*\)\s*\{{)")
+              return pat.subn(lambda m: m.group(1) + "\n" + snippet + "\n", txt, count=1)
+
           welcome = find_file("ui/welcome.c")
           if inject_include(welcome):
               txt = welcome.read_text(encoding="utf-8", errors="ignore")
@@ -104,7 +116,7 @@ jobs:
               txt = main_c.read_text(encoding="utf-8", errors="ignore")
               if "US8ITA_DrawTxBanner" not in txt:
                   helper = (
-                      "\nstatic __attribute__((unused)) void US8ITA_DrawTxBanner(uint8_t is_dsb)\n"
+                      "\nstatic void US8ITA_DrawTxBanner(uint8_t is_dsb)\n"
                       "{\n"
                       "    for (uint8_t y = 0; y < 16; y++) {\n"
                       "        for (uint8_t x = 0; x < 32; x++) {\n"
@@ -116,8 +128,53 @@ jobs:
                       '    UI_PrintStringSmallBold(is_dsb ? "TX DSB 6K" : "TX FM", 0, 127, 2);\n'
                       "}\n"
                   )
-                  main_c.write_text(txt + helper, encoding="utf-8")
-                  print("main.c helper added")
+                  txt += helper
+              txt, n_draw = inject_at_func_start(
+                  txt,
+                  "UI_DisplayMain",
+                  "    if (gCurrentFunction == FUNCTION_TRANSMIT) { US8ITA_DrawTxBanner(gUs8itaDsbActive); }",
+              )
+              main_c.write_text(txt, encoding="utf-8")
+              print(f"main.c TX banner hooked: {n_draw}")
+
+          radio_c = find_file("radio.c")
+          if inject_include(radio_c):
+              txt = radio_c.read_text(encoding="utf-8", errors="ignore")
+              tx_hook = (
+                  "    {\n"
+                  "        uint8_t _mod = (uint8_t)gEeprom.VfoInfo[gEeprom.TX_VFO].Modulation;\n"
+                  "        uint32_t _f  = gEeprom.VfoInfo[gEeprom.TX_VFO].pTX->Frequency;\n"
+                  "        uint8_t _dsb = 0;\n"
+                  "        us8ita_resolve_tx_mod(_mod, US8ITA_DEFAULT_TX_POLICY, &_dsb);\n"
+                  "        gUs8itaDsbActive  = _dsb;\n"
+                  "        gUs8itaTxFreq10hz = _f;\n"
+                  "        if (_dsb) { bk4819_enter_dsb_tx(120u, _f); }\n"
+                  "    }"
+              )
+              txt, n_tx = inject_at_func_start(txt, "RADIO_SetTxParameters", tx_hook)
+              rx_hook = (
+                  "    if (gUs8itaDsbActive) {\n"
+                  "        bk4819_restore_normal_tx(gUs8itaTxFreq10hz);\n"
+                  "        gUs8itaDsbActive = 0;\n"
+                  "    }"
+              )
+              txt, n_rx = inject_at_func_start(txt, "RADIO_SetupRegisters", rx_hook)
+              radio_c.write_text(txt, encoding="utf-8")
+              print(f"radio.c hooked: tx={n_tx}, rx={n_rx}")
+
+          app_c = find_file("app/app.c")
+          if inject_include(app_c):
+              txt = app_c.read_text(encoding="utf-8", errors="ignore")
+              slice_hook = (
+                  "    if (gCurrentFunction == FUNCTION_TRANSMIT && gUs8itaDsbActive) {\n"
+                  "        bk4819_dsb_envelope_step(gUs8itaTxFreq10hz);\n"
+                  "    } else if (gCurrentFunction != FUNCTION_TRANSMIT) {\n"
+                  "        (void)us8ita_vox_should_trigger(gEeprom.VOX_SWITCH ? gEeprom.VOX_LEVEL : 0, (uint16_t *)&gUs8itaVoxHold);\n"
+                  "    }"
+              )
+              txt, n_app = inject_at_func_start(txt, "APP_TimeSlice10ms", slice_hook)
+              app_c.write_text(txt, encoding="utf-8")
+              print(f"app.c hooked: {n_app}")
           PY
 
       - name: Собрать бинарный файл
