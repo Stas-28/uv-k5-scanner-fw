@@ -62,7 +62,7 @@ jobs:
               wtxt = welcome.read_text(encoding="utf-8", errors="ignore")
               wtxt = re.sub(
                   r"(ST7565_BlitFullScreen\s*\(\s*\)\s*;)",
-                  r'    memset(gFrameBuffer[4], 0, 128);\n    UI_PrintStringSmallBold("US8ITA v1.0", 0, 127, 4);\n    \1',
+                  r'    memset(gFrameBuffer[4], 0, 128);\n    UI_PrintStringSmall("US8ITA v1.0", 0, 127, 4);\n    \1',
                   wtxt,
               )
               welcome.write_text(wtxt, encoding="utf-8")
