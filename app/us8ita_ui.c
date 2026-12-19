@@ -74,6 +74,15 @@ static uint16_t s_vox_hold = 0;
 static uint8_t  s_spec_bars[64];
 static uint16_t s_fm_bc_100khz = 1000; // 100.0 МГц по умолчанию для вещательного FM-радио
 
+// Компактный вывод одной строки (ширина символа 6 px, максимум 20 символов без переноса)
+static void draw_line_small(const char *text, uint8_t line, bool centered)
+{
+    char clipped[21];
+    strncpy(clipped, text, 20);
+    clipped[20] = '\0';
+    UI_PrintString(clipped, 0, 127, line, 6, centered);
+}
+
 // Боковая кнопка PTT подключена напрямую к GPIOC_PIN_PTT (активный уровень LOW)
 static bool is_ptt_pressed(void)
 {
@@ -137,13 +146,13 @@ static void draw_s_meter_bar(uint16_t rssi)
         px = 124;
     }
     for (uint8_t x = 2; x < (uint8_t)(2 + px); x++) {
-        set_pixel(x, 18);
-        set_pixel(x, 19);
+        set_pixel(x, 22);
+        set_pixel(x, 23);
     }
     for (uint8_t s = 1; s <= 9; s++) {
         int16_t s_dbm = -141 + (int16_t)(s - 1u) * 6;
         uint8_t tx = (uint8_t)(2 + ((s_dbm + 141) * 124) / 108);
-        set_pixel(tx, 20);
+        set_pixel(tx, 24);
     }
 }
 
@@ -163,9 +172,9 @@ static void draw_tx_overlay(bool is_dsb)
     snprintf(line, sizeof(line), "%s %s",
              is_dsb ? "TX DSB 6K" : "TX FM",
              PWR_NAMES[gRadio.pwr_idx % 3]);
-    UI_PrintStringSmall(line, 0, 127, 3);
+    draw_line_small(line, 3, true);
     snprintf(line, sizeof(line), "%lu.%03lu MHz", (unsigned long)mhz, (unsigned long)khz);
-    UI_PrintStringSmall(line, 0, 127, 5);
+    draw_line_small(line, 5, true);
     ST7565_BlitFullScreen();
 }
 
@@ -187,12 +196,12 @@ static void run_broadcast_fm_radio(void)
     while (1) {
         char buf[24];
         memset(gFrameBuffer, 0, sizeof(gFrameBuffer));
-        UI_PrintStringSmall("FM RADIO (87.5-108)", 0, 127, 1);
+        draw_line_small("FM RADIO 87.5-108", 0, true);
         snprintf(buf, sizeof(buf), "%u.%u MHz",
                  (unsigned)(s_fm_bc_100khz / 10u),
                  (unsigned)(s_fm_bc_100khz % 10u));
-        UI_PrintStringSmall(buf, 0, 127, 3);
-        UI_PrintStringSmall("UP/DN:TUNE  EXIT:BACK", 0, 127, 5);
+        draw_line_small(buf, 3, true);
+        draw_line_small("UP/DN:TUNE EXIT:BACK", 6, true);
         ST7565_BlitFullScreen();
 
         if (is_ptt_pressed()) {
@@ -308,10 +317,10 @@ void US8ITA_RunSimpleMenu(void)
         format_menu_value(gRadio.menu_idx, val, sizeof(val));
 
         memset(gFrameBuffer, 0, sizeof(gFrameBuffer));
-        UI_PrintStringSmall("MENU (1-9)", 0, 127, 0);
-        UI_PrintStringSmall(SIMPLE_MENU_NAMES[gRadio.menu_idx % 9], 0, 127, 2);
-        UI_PrintStringSmall(val, 0, 127, 4);
-        UI_PrintStringSmall("UP/DN:ITEM  */M:VAL", 0, 127, 6);
+        draw_line_small("MENU (1-9)", 0, true);
+        draw_line_small(SIMPLE_MENU_NAMES[gRadio.menu_idx % 9], 2, true);
+        draw_line_small(val, 4, true);
+        draw_line_small("UP/DN:ITEM  */M:VAL", 6, true);
         ST7565_BlitFullScreen();
 
         KEY_Code_t k = KEYBOARD_Poll();
@@ -406,8 +415,8 @@ void US8ITA_RunSpectrum(void)
                 SYSTEM_DelayMs(1);
                 uint16_t rssi = BK4819_GetRSSI();
                 uint8_t h = (rssi > 40u) ? (uint8_t)((rssi - 40u) / 4u) : 1u;
-                if (h > 38u) {
-                    h = 38u;
+                if (h > 36u) {
+                    h = 36u;
                 }
                 s_spec_bars[i] = h;
             }
@@ -441,7 +450,7 @@ void US8ITA_RunSpectrum(void)
         uint8_t is_dsb = (gRadio.mod != MOD_FM && gRadio.tx_policy == TX_POLICY_DSB_EXP) ? 1u : 0u;
         memset(gFrameBuffer, 0, sizeof(gFrameBuffer));
 
-        // Строка 0: имя сохранённого канала (если выбран через EXIT) или диапазон + модуляция + полоса + мощность
+        // Строка 0: имя сохранённого канала (EXIT) или диапазон + модуляция + полоса + мощность
         char top[24];
         const char *tag;
         if (gRadio.show_preset) {
@@ -456,9 +465,9 @@ void US8ITA_RunSpectrum(void)
                  MOD_NAMES[gRadio.mod % 3],
                  us8ita_get_bw_label(is_dsb, gRadio.fm_bw_idx),
                  PWR_CHAR[gRadio.pwr_idx % 3]);
-        UI_PrintStringSmall(top, 0, 127, 0);
+        draw_line_small(top, 0, false);
 
-        // Строка 1: частота + S-метр IARU R1
+        // Строка 1 (с отступом в 2 страницы от строки 0): частота + S-метр IARU R1
         char mid[24];
         if (digit_cnt > 0) {
             snprintf(mid, sizeof(mid), "IN:%lu kHz M=OK", (unsigned long)digits_khz);
@@ -469,11 +478,11 @@ void US8ITA_RunSpectrum(void)
             uint32_t khz = (gRadio.freq_10hz % 100000u) / 100u;
             snprintf(mid, sizeof(mid), "%lu.%03lu %s", (unsigned long)mhz, (unsigned long)khz, sm);
         }
-        UI_PrintStringSmall(mid, 0, 127, 1);
+        draw_line_small(mid, 1, false);
 
         draw_s_meter_bar(center_rssi);
 
-        for (uint8_t y = 23; y < 62; y += 3) {
+        for (uint8_t y = 26; y < 62; y += 3) {
             set_pixel(64, y);
         }
 
